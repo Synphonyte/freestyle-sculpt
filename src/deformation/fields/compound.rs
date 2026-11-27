@@ -22,8 +22,9 @@ use crate::{deformation::DeformationField, ray::FaceIntersection, selectors::Mes
 ///   the summed movement, which is what the step count in
 ///   [`DeformationField::apply`] needs, but it can exceed the exact maximum of the
 ///   sum.
-/// - [`allow_topology_change`](DeformationField::allow_topology_change) keeps the
-///   trait's default of `true`; it does not combine the fields' answers.
+/// - [`allow_topology_change`](DeformationField::allow_topology_change) is the
+///   conjunction of the fields' answers: a field that cannot tolerate topology changes
+///   does not get them forced on it by being put in a compound.
 ///
 /// `C` is the number of fields and is fixed at compile time; see
 /// [`Self::new`].
@@ -158,5 +159,60 @@ impl<const C: usize> DeformationField for CompoundDeformation<C> {
         }
 
         movement * movement
+    }
+
+    #[inline]
+    fn allow_topology_change(&self) -> bool {
+        // A field that cannot tolerate a topology change cannot have one forced on it by
+        // being put in a compound, so a single `false` among the fields decides.
+        self.fields
+            .iter()
+            .all(|field| field.allow_topology_change())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A field that moves nothing and answers [`DeformationField::allow_topology_change`]
+    /// with `flag`.
+    struct TopologyFlag(bool);
+
+    impl DeformationField for TopologyFlag {
+        fn vertex_movement(
+            &self,
+            _vertex: VertexId,
+            _position: Vec3,
+            _mesh_graph: &MeshGraph,
+        ) -> Vec3 {
+            Vec3::ZERO
+        }
+
+        fn intersection(&self) -> Option<&FaceIntersection> {
+            None
+        }
+
+        fn update_intersection(&mut self, _mesh_graph: &MeshGraph) {}
+
+        fn allow_topology_change(&self) -> bool {
+            self.0
+        }
+    }
+
+    fn compound<const C: usize>(flags: [bool; C]) -> CompoundDeformation<C> {
+        CompoundDeformation::new(
+            flags.map(|flag| Box::new(TopologyFlag(flag)) as Box<dyn DeformationField>),
+        )
+    }
+
+    #[test]
+    fn allow_topology_change_needs_every_field_to_allow_it() {
+        assert!(compound([true]).allow_topology_change());
+        assert!(
+            !compound([true, false]).allow_topology_change(),
+            "one field that needs the topology stable must not be overruled"
+        );
+        assert!(!compound([false, false]).allow_topology_change());
     }
 }

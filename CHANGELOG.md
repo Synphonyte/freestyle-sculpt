@@ -35,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`mesh-graph`'s new `cast_local_ray_and_get_face`) instead of projecting the hit
   point back onto the mesh. The second query is gone, and the returned face can no
   longer be one the ray did not hit
+- `CompoundDeformation` reports `allow_topology_change` as the conjunction of its
+  fields' answers, so a field that needs the topology to stay put is not overruled by
+  being put in a compound
 - Fixed the examples' build (missing `mask` argument, bevy 0.20, mesh-graph main,
   and no more sibling `../mesh-graph` checkout needed for the log viewer)
 

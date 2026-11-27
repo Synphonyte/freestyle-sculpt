@@ -583,3 +583,86 @@ fn erode_dilate_max_movement_scales_with_strength_squared() {
         );
     }
 }
+
+/// Two arms of one strip, folded so they run 0.1 apart. Every vertex of the other arm is
+/// 0.1 away in space and ~1 along the surface, so a selector that only knows Euclidean
+/// distance reaches across the gap while a geodesic one must not.
+#[test]
+fn geodesic_selection_does_not_cross_a_gap() {
+    use crate::ray::Ray;
+    use crate::selectors::{
+        DistanceWithFalloff, GeodesicWithFalloff, MeshSelector, SMOOTH_FALLOFF,
+    };
+    use glam::Vec3;
+
+    const GAP: f32 = 0.1;
+    const ARM: f32 = 2.0;
+    const WIDTH: f32 = 1.0;
+    const STEPS: usize = 41;
+    const ACROSS: usize = 8;
+
+    // The strip's centre line: out along z = 0, up over the fold, back along z = GAP.
+    let path = |s: f32| -> (f32, f32) {
+        if s <= ARM {
+            (s, 0.0)
+        } else if s <= ARM + GAP {
+            (ARM, s - ARM)
+        } else {
+            (ARM - (s - ARM - GAP), GAP)
+        }
+    };
+
+    let mut soup = Vec::new();
+    let point = |i: usize, j: usize| {
+        let (x, z) = path(0.1 * i as f32);
+        Vec3::new(x, WIDTH * j as f32 / ACROSS as f32, z)
+    };
+    for i in 0..STEPS {
+        for j in 0..ACROSS {
+            soup.extend([point(i, j), point(i + 1, j), point(i + 1, j + 1)]);
+            soup.extend([point(i, j), point(i + 1, j + 1), point(i, j + 1)]);
+        }
+    }
+
+    let mesh_graph = MeshGraph::triangles(&soup).expect("the folded strip must build a mesh graph");
+    // Aim at the outer arm, away from the fold.
+    let hit = Ray {
+        origin: Vec3::new(1.5, 0.5, 5.0),
+        direction: Vec3::NEG_Z,
+    }
+    .cast_ray_and_get_face_id(&mesh_graph)
+    .expect("the ray should hit the outer arm");
+    assert!(
+        (hit.point.z - GAP).abs() < 1e-4,
+        "the ray should hit the outer arm at z = {GAP}, got {:?}",
+        hit.point
+    );
+
+    let geodesic = GeodesicWithFalloff::sphere(0.3, 0.2, SMOOTH_FALLOFF).select(&mesh_graph, &hit);
+    assert!(
+        !geodesic.vertex_to_weight.is_empty(),
+        "the geodesic selection must not be empty"
+    );
+    for v_id in geodesic.vertex_to_weight.keys() {
+        let z = mesh_graph
+            .positions
+            .get(*v_id)
+            .expect("selected vertex must be live")
+            .z;
+        assert!(
+            z > GAP - 1e-4,
+            "geodesic selection crossed the gap: vertex {v_id:?} at z = {z}"
+        );
+    }
+
+    // The same sphere, measured in space instead of along the surface, does reach across,
+    // so this fixture would catch a selector that leaked through the gap.
+    let euclidean = DistanceWithFalloff::sphere(0.3, 0.2, SMOOTH_FALLOFF).select(&mesh_graph, &hit);
+    assert!(
+        euclidean
+            .vertex_to_weight
+            .keys()
+            .any(|v_id| mesh_graph.positions.get(*v_id).is_some_and(|p| p.z < 0.05)),
+        "the fixture is not discriminating: the Euclidean selector did not reach the other arm"
+    );
+}

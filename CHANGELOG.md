@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Documented the step cap, `punch_hole` needing vertex normals (now a
   `debug_assert!`) and that `TopologyManager` must be recreated when the sculpt
   params change
+- Documented `CompoundDeformation`: which part of the compound's behaviour is
+  derived from its fields, why its movement bound is conservative, and a doc
+  example of summing a dilating and an eroding field that `cargo test` runs
 - Fixed the examples' build (missing `mask` argument, bevy 0.20, mesh-graph main,
   and no more sibling `../mesh-graph` checkout needed for the log viewer)
 

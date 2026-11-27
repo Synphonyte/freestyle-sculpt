@@ -175,6 +175,44 @@ fn translate_max_movement_scales_with_strength_squared() {
     }
 }
 
+/// `cast_ray_and_get_face_id` returns the face the ray hit, with a `point`/`toi` pair that
+/// agree with each other: the brush selects around `point` on `face`.
+#[test]
+fn ray_hit_reports_the_face_it_hit() {
+    use crate::ray::Ray;
+    use glam::Vec3;
+    use mesh_graph::primitives::IcoSphere;
+
+    let mesh_graph = MeshGraph::from(IcoSphere {
+        subdivisions: 2,
+        radius: 1.0,
+    });
+    let ray = Ray {
+        origin: Vec3::new(5.0, 0.0, 0.0),
+        direction: Vec3::NEG_X,
+    };
+    let hit = ray.cast_ray_and_get_face_id(&mesh_graph).unwrap();
+
+    assert!((hit.point - ray.point_at(hit.toi)).length() < 1e-6);
+    assert!(
+        (hit.point.x - 1.0).abs() < 0.05,
+        "the first hit on a unit sphere is at x = 1, got {:?}",
+        hit.point
+    );
+
+    // The reported face must be the triangle the ray hit, so its plane has to contain
+    // the hit point. The next face's plane is far enough away on this sphere to tell.
+    let face_normal = mesh_graph
+        .triangle(hit.face.index)
+        .normal()
+        .expect("the hit face must not be degenerate");
+    let distance_to_face = (hit.point - hit.face.center(&mesh_graph)).dot(face_normal);
+    assert!(
+        distance_to_face.abs() < 1e-5,
+        "the hit point is {distance_to_face} off the reported face's plane"
+    );
+}
+
 /// Without topology changes the protected sets are never drained by a merge pass,
 /// so the cleanup itself must clear them, or they grow across strokes.
 #[test]

@@ -1,6 +1,5 @@
 use glam::Vec3;
 use mesh_graph::{Face, MeshGraph};
-use parry3d::query::{PointQueryWithLocation, RayCast};
 
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -19,14 +18,18 @@ impl Ray {
     pub fn cast_ray_and_get_face_id(self, mesh_graph: &MeshGraph) -> Option<FaceIntersection> {
         let parry_ray = self.into();
 
-        let toi = mesh_graph.cast_local_ray(&parry_ray, f32::MAX, true)?;
-        let point = parry_ray.point_at(toi);
+        // One query: the ray cast names the triangle it hit, which is the face the brush
+        // acts on. Projecting the hit point back onto the mesh was a second BVH query, and
+        // it could name a different face than the ray hit (a hit on an edge shared by two
+        // faces, or a sheet just behind the hit).
+        let (face, hit) = mesh_graph.cast_local_ray_and_get_face(&parry_ray, f32::MAX, true)?;
+        let toi = hit.time_of_impact;
 
-        // TODO : implement cast_local_ray_and_get_location so this is not necessary
-        let (_, face) =
-            mesh_graph.project_local_point_and_get_location_with_max_dist(point, true, f32::MAX)?;
-
-        Some(FaceIntersection { point, face, toi })
+        Some(FaceIntersection {
+            point: parry_ray.point_at(toi),
+            face,
+            toi,
+        })
     }
 }
 

@@ -45,6 +45,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consumed and the same body at a finer resolution surviving
 - Fixed the examples' build (missing `mask` argument, bevy 0.20, mesh-graph main,
   and no more sibling `../mesh-graph` checkout needed for the log viewer)
+- `TopologyManager::sync_mesh_graph` only moves the collider of a vertex that actually
+  moved. Setting every collider's translation marked all of them modified, and rapier's
+  next step redoes the broad-phase AABB and the narrow-phase pairs of exactly the
+  modified colliders, so every cleanup iteration - and with topology changes, every
+  merge - paid for a whole-mesh collision step. Measured, same fixtures, 3 runs each:
+  a 60-stroke brush pass 1.6-1.8x faster, the hourglass open 1.3x, a two-sheet weld
+  1.35-1.45x. The merged geometry is unchanged (`sync_marks_only_the_colliders_that_moved`
+  pins the property)
+
+  Scoping the cleanup pass itself to the region a merge touched was measured and
+  dropped: mesh-graph's collapse takes whole-mesh boundary and wire-edge snapshots as
+  soon as it collapses one edge and searches the whole boundary for the loops it
+  opened, so a scoped pass cost 2.0 ms against 2.3 ms for a whole-mesh one at 122k
+  halfedges, while adding an iteration per merge
 
 ## [0.12.0] - 2026-09-13
 

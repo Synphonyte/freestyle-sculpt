@@ -1,3 +1,5 @@
+use hashbrown::hash_map::Entry;
+
 use crate::hash::{HashMap, HashSet};
 use mesh_graph::{FaceId, HalfedgeId, MergeVerticesOneRing, MeshGraph, VertexId};
 use rapier3d::prelude::*;
@@ -1496,17 +1498,29 @@ impl TopologyManager {
         None
     }
 
+    /// Moves every vertex's collider to the vertex's position, and adds or removes the
+    /// collider of a vertex that appeared or went away.
+    ///
+    /// A collider is only touched when its vertex actually moved. `set_translation`
+    /// marks the collider modified, and rapier's next step redoes the broad-phase AABB
+    /// and the narrow-phase pairs of exactly the modified colliders; marking all of
+    /// them every time turns each merge into a whole-mesh collision step. The comparison
+    /// costs one read per vertex, the write it avoids costs the whole mesh.
     pub fn sync_mesh_graph(&mut self, mesh_graph: &MeshGraph, sculpt_params: &SculptParams) {
         for (vertex_id, &position) in mesh_graph.positions.iter() {
-            let collider_handle = *self
-                .vertex_id_to_collider_handle
-                .entry(vertex_id)
-                .or_insert_with(|| {
-                    self.collider_set
-                        .insert(Self::create_collider(sculpt_params, vertex_id))
-                });
-
-            self.collider_set[collider_handle].set_translation(position);
+            match self.vertex_id_to_collider_handle.entry(vertex_id) {
+                Entry::Occupied(entry) => {
+                    let collider_handle = *entry.get();
+                    if self.collider_set[collider_handle].translation() != position {
+                        self.collider_set[collider_handle].set_translation(position);
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    let collider =
+                        Self::create_collider(sculpt_params, vertex_id).translation(position);
+                    entry.insert(self.collider_set.insert(collider));
+                }
+            }
         }
 
         let mut removed_vertices = Vec::new();
@@ -1589,5 +1603,87 @@ impl<'a> PhysicsHooks for TopologyPhysicsHooks<'a> {
 
             norm_1.dot(norm_2) <= 0.3
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_graph::{Vertex, primitives::IcoSphere};
+
+    /// One collision step: this is what clears the per-collider modified flags. Draining
+    /// the list alone leaves them set, and rapier then never re-lists a collider.
+    fn step(topology_manager: &mut TopologyManager, mesh_graph: &MeshGraph) {
+        topology_manager.collision_pipeline.step(
+            0.002,
+            &mut topology_manager.island_manager,
+            &mut topology_manager.broad_phase,
+            &mut topology_manager.narrow_phase,
+            &mut topology_manager.rigid_body_set,
+            &mut topology_manager.collider_set,
+            &TopologyPhysicsHooks {
+                mesh_graph,
+                protected_vertices: &topology_manager.protected_vertices,
+            },
+            &(),
+        );
+    }
+
+    /// `sync_mesh_graph` may only mark the colliders of vertices that actually moved.
+    ///
+    /// That flag is what makes rapier redo a collider's AABB and its narrow-phase pairs
+    /// in the next step, so marking all of them turns every merge into a whole-mesh
+    /// collision step - the cost this test exists to keep out.
+    #[test]
+    fn sync_marks_only_the_colliders_that_moved() {
+        let mut mesh_graph = MeshGraph::from(IcoSphere {
+            subdivisions: 2,
+            radius: 1.0,
+        });
+        let params = SculptParams::from_mesh_graph(&mesh_graph, 0.0);
+        let mut topology_manager = TopologyManager::new(&mesh_graph, params);
+
+        // `new` inserts one collider per vertex, which marks each of them modified.
+        step(&mut topology_manager, &mesh_graph);
+
+        // Nothing moved: nothing may be marked.
+        topology_manager.sync_mesh_graph(&mesh_graph, &params);
+        assert!(
+            topology_manager.collider_set.take_modified().is_empty(),
+            "a sync without a moved vertex marked colliders modified"
+        );
+
+        // A moved vertex marks its own collider, and only that one.
+        let moved = mesh_graph.vertices.keys().next().unwrap();
+        mesh_graph.positions[moved] += glam::Vec3::X * 0.05;
+        topology_manager.sync_mesh_graph(&mesh_graph, &params);
+        let modified = topology_manager.collider_set.take_modified();
+        assert_eq!(
+            &modified[..],
+            &[topology_manager.vertex_id_to_collider_handle[&moved]]
+        );
+
+        // A vertex that appears gets a collider where it is, not one at the origin that a
+        // later update would have to drag into place.
+        let added = mesh_graph.vertices.insert(Vertex::default());
+        let position = glam::Vec3::new(0.5, -0.25, 0.75);
+        mesh_graph.positions.insert(added, position);
+        topology_manager.sync_mesh_graph(&mesh_graph, &params);
+        let handle = topology_manager.vertex_id_to_collider_handle[&added];
+        assert_eq!(
+            topology_manager.collider_set[handle].translation(),
+            position
+        );
+
+        // A vertex that went away loses its collider and its mapping.
+        mesh_graph.vertices.remove(added);
+        mesh_graph.positions.remove(added);
+        topology_manager.sync_mesh_graph(&mesh_graph, &params);
+        assert!(
+            !topology_manager
+                .vertex_id_to_collider_handle
+                .contains_key(&added)
+        );
+        assert!(topology_manager.collider_set.get(handle).is_none());
     }
 }

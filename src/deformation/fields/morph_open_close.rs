@@ -26,7 +26,17 @@ use crate::{
 /// `|amount| <= 200 * max_move_dist`. `0`, non-finite or near-zero
 /// values are a no-op (warns). Topology merges run between and after the
 /// two phases via [`cleanup_mesh`] with `allow_topology_change = true`,
-/// so a close can fuse sheets separated by less than `params.max_thickness`.
+/// so a close can fuse sheets separated by less than `2 * params.max_thickness_half`.
+///
+/// That merge distance is a property of the mesh, not of the solid: `max_thickness_half`
+/// scales with `max_edge_length`, and eroding moves every surface inward, so both sides of
+/// a body approach each other. A part that comes within the merge distance during the
+/// erode phase is welded and the following cleanup collapses it, so on a coarse mesh an
+/// open can delete a body that still has material left after the amount - while the same
+/// body at a finer resolution survives. Both outcomes are pinned by
+/// `eroding_a_thin_box_follows_the_mesh_not_the_solid`. If a part must not be removed, keep
+/// `thickness - 2 * amount` (the thickness the erosion leaves) clearly above
+/// `2 * params.max_thickness_half`.
 ///
 /// To allow for non-uniform open/close amounts, you can provide a tuple of two values to `amount`.
 /// The first value is used for the first phase, and the second value is used for the second phase.
@@ -293,6 +303,19 @@ mod tests {
         indices.extend(other_indices.into_iter().map(|i| i + offset));
 
         let mut mesh = MeshGraph::indexed_triangles(&positions, &indices);
+        mesh.compute_vertex_normals();
+        mesh.rebuild_bvh();
+        mesh
+    }
+
+    /// A closed box `size × size × thickness`, `n` quads per side: [`tessellated_cube`]
+    /// with its z extent scaled down.
+    fn scaled_box(n: usize, size: f32, thickness: f32) -> MeshGraph {
+        let (positions, indices) = tessellated_cube(Vec3::ZERO, size, n);
+        let mut mesh = MeshGraph::indexed_triangles(&positions, &indices);
+        for (_, position) in mesh.positions.iter_mut() {
+            position.z *= thickness / size;
+        }
         mesh.compute_vertex_normals();
         mesh.rebuild_bvh();
         mesh
@@ -1370,5 +1393,41 @@ mod tests {
             mesh_graph.log_rerun();
             mesh_graph::RR.flush_blocking().unwrap();
         }
+    }
+
+    /// The merge distance is a property of the mesh, not of the solid: eroding moves every
+    /// surface inward, so the two sides of a body approach each other, and once they come
+    /// within `2 * max_thickness_half` they are welded and the following cleanup collapses
+    /// them. A coarse mesh therefore deletes a body that still has material left after the
+    /// erode amount, while the same body at a finer resolution survives.
+    ///
+    /// Both outcomes are pinned here on purpose. The first is a known limitation, documented
+    /// on [`morphological_open_close`]; if it ever changes, this test and that paragraph have
+    /// to change together.
+    #[test]
+    fn eroding_a_thin_box_follows_the_mesh_not_the_solid() {
+        // Walls 1.0 apart, erode 0.25: the erosion alone leaves 0.5 of material.
+        let mut mesh = scaled_box(8, 2.0, 1.0);
+        let params = SculptParams::from_mesh_graph(&mesh, 0.0);
+        let merge_distance = 2.0 * params.max_thickness_half;
+        let mut tm = TopologyManager::new(&mesh, params);
+        morphological_open_close(&mut mesh, &params, &mut tm, 0.25, ());
+        assert!(
+            mesh.vertices.is_empty(),
+            "a coarse mesh (merge distance {merge_distance:.3}) is expected to weld and \
+             collapse the 1.0 thick box; {} vertices left",
+            mesh.vertices.len()
+        );
+
+        let mut mesh = scaled_box(16, 2.0, 1.0);
+        let params = SculptParams::from_mesh_graph(&mesh, 0.0);
+        let merge_distance = 2.0 * params.max_thickness_half;
+        let mut tm = TopologyManager::new(&mesh, params);
+        morphological_open_close(&mut mesh, &params, &mut tm, 0.25, ());
+        assert!(
+            !mesh.vertices.is_empty(),
+            "the finer mesh (merge distance {merge_distance:.3}) keeps the same box"
+        );
+        assert_eq!(boundary_halfedges(&mesh), 0, "the open left a hole");
     }
 }

@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CompoundDeformation` reports `allow_topology_change` as the conjunction of its
   fields' answers, so a field that needs the topology to stay put is not overruled by
   being put in a compound
+- Documented that an open's merge distance (`2 * max_thickness_half`, which scales with
+  `max_edge_length`) can weld and collapse a thin body during its erode phase, so a
+  coarse mesh can lose a part that still has material after the amount.
+  `eroding_a_thin_box_follows_the_mesh_not_the_solid` pins a coarse case that is
+  consumed and the same body at a finer resolution surviving
 - Fixed the examples' build (missing `mask` argument, bevy 0.20, mesh-graph main,
   and no more sibling `../mesh-graph` checkout needed for the log viewer)
 

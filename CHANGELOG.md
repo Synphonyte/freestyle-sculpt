@@ -5,7 +5,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Updated `mesh-graph` to 0.12, `parry3d` to 0.31, `bevy` to 0.20 and `rerun` to 0.40.
+- Updated `mesh-graph` to 0.12, `parry3d` to 0.31, `bevy` to 0.20 and `rerun` to 0.43.
   `TopologyManager`'s protected sets are now `mesh_graph::hash` sets
 - `morphological_open_close` zips sheets that its offset puts exactly face to face
   before merging, which used to tear holes

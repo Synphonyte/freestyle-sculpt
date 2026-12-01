@@ -19,10 +19,12 @@
 //!
 //! ## Customize sculpting
 //!
-//! To implement a custom deformation field, you can create a struct that implements the [`DeformationField`] trait. Have a look
+//! To implement a custom deformation field, you can create a struct that implements the
+//! [`deformation::DeformationField`] trait. Have a look
 //! at the existing deformation fields in the [`deformation`] module for inspiration.
 //!
-//! If you want to implement a custom selection strategy, you can create a struct that implements the [`MeshSelector`] trait. Have a look
+//! If you want to implement a custom selection strategy, you can create a struct that
+//! implements the [`selectors::MeshSelector`] trait. Have a look
 //! at the existing selection strategies in the [`selectors`] module for inspiration.
 
 use itertools::Itertools;

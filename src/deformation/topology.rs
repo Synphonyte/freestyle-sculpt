@@ -571,7 +571,8 @@ fn rebuild_region(region: &CapturedRegion) -> (MeshGraph, Vec<VertexId>) {
 }
 
 /// Puts each captured vertex's outgoing halfedges back in the order the live
-/// mesh had them, and re-points its seed. See [`CapturedRegion`].
+/// mesh had them, and re-points its seed. The capture is the `CapturedRegion`
+/// tuple in this module, which stays private.
 pub fn restore_outgoing_order(
     mesh_graph: &mut MeshGraph,
     vertex_ids: &[VertexId],

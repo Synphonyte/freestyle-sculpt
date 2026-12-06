@@ -179,8 +179,12 @@ pub fn punch_hole(
             break;
         }
 
-        // The punch moves a region this loop tracks, not a set the caller keeps: the merge
-        // iterations have to see the whole mesh anyway.
+        // Whole mesh on purpose: the punch drags a band of vertices through the surface, so
+        // its region is a band across the mesh rather than a local patch, and the merge
+        // iterations that follow see the whole mesh anyway. Seeding it with the vertices this
+        // iteration displaced was measured and is a loss - the ten recorded replays went from
+        // 39.8 s to 44.5 s, because the seeded first iteration only defers work the whole-mesh
+        // iteration after the merge then does again.
         cleanup_mesh(mesh_graph, params, topology_manager, true, None);
         mesh_graph.compute_vertex_normals();
 

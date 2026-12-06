@@ -15,6 +15,7 @@ pub use topology::*;
 pub use traits::*;
 
 use crate::SculptParams;
+use crate::hash::HashSet;
 use glam::Vec3;
 use mesh_graph::EdgeLengthCleanup;
 
@@ -99,8 +100,18 @@ pub(crate) fn normals_cover_mesh(mesh_graph: &MeshGraph) -> bool {
 /// stroke moved, a brush-region pass costs 0.009 ms per pass against 0.186 ms whole at
 /// 55,680 halfedges, with the same faces removed.
 ///
-/// The subdivide half is still whole-mesh, and so is the collision step around the merge
-/// ([`TopologyManager::sync_mesh_graph`] keeps the latter incremental).
+/// The subdivide half is seeded the same way and on the same iteration, with the deformation's
+/// vertices *plus* what the collapse reported moving: a collapse to a midpoint lengthens some of
+/// the survivor's edges, so seeding it with only the deformation's vertices would leave edges
+/// the collapse pushed past `max_length` unsplit (measured on the recorded replays: 6 such edges
+/// over 224 strokes, 0 once the collapse's report is added). It needs less growth than the
+/// collapse - a split moves no existing vertex, so only the halves a split creates can still be
+/// too long, which the scoped inner already re-queues. 0.213 ms per whole-mesh pass against
+/// 0.037 ms seeded on a 55,680-halfedge grid, for a stroke that stretches one vertex, with the
+/// same 18 halfedges added by both.
+///
+/// The collision step around the merge stays whole-mesh;
+/// [`TopologyManager::sync_mesh_graph`] keeps it incremental.
 pub fn cleanup_mesh(
     mesh_graph: &mut MeshGraph,
     params: &SculptParams,
@@ -152,14 +163,24 @@ fn cleanup_mesh_inner(
                 &topology_manager.protected_halfedges,
             );
         }
+        // Seeded from what the caller moved. What the collapse itself moves goes into the same
+        // set, because collapsing to a midpoint lengthens some of the survivor's edges: the
+        // subdivision below has to be seeded where the collapse worked too, or an edge it
+        // pushed past `max_length` is never split.
+        let mut cleaned: Vec<mesh_graph::VertexId> = Vec::new();
         let collapse_outcome = match moved {
             Some(moved) if iteration == 0 && !moved.is_empty() => {
-                topology::collapse_around_with_weld_capture(
+                let mut collapse_moved: HashSet<mesh_graph::VertexId> = HashSet::default();
+                let outcome = topology::collapse_around_with_weld_capture(
                     mesh_graph,
                     moved,
                     params.min_edge_length_squared,
                     &mut topology_manager.protected_vertices,
-                )
+                    &mut collapse_moved,
+                );
+                cleaned.extend(moved.iter().copied());
+                cleaned.extend(collapse_moved);
+                outcome
             }
             _ => topology::collapse_until_edges_above_min_length_with_weld_capture(
                 mesh_graph,
@@ -178,11 +199,20 @@ fn cleanup_mesh_inner(
                 &topology_manager.protected_halfedges,
             );
         }
-        let subdivide_outcome = mesh_graph.subdivide_until_edges_below_max_length(
-            params.max_edge_length_squared,
-            &mut topology_manager.protected_halfedges,
-            &mut topology_manager.protected_vertices,
-        );
+        let subdivide_outcome = if cleaned.is_empty() {
+            mesh_graph.subdivide_until_edges_below_max_length(
+                params.max_edge_length_squared,
+                &mut topology_manager.protected_halfedges,
+                &mut topology_manager.protected_vertices,
+            )
+        } else {
+            mesh_graph.subdivide_until_edges_below_max_length_around(
+                cleaned.iter().copied(),
+                params.max_edge_length_squared,
+                &mut topology_manager.protected_halfedges,
+                &mut topology_manager.protected_vertices,
+            )
+        };
 
         #[cfg(test)]
         cleanup_probe::record(cleanup_probe::Phase::Cleanup, mesh_graph);

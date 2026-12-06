@@ -147,11 +147,13 @@ pub(crate) fn collapse_around_with_weld_capture(
     moved_vertices: &[VertexId],
     min_len_sqr: f32,
     marked_vertices: &mut HashSet<VertexId>,
+    moved_out: &mut HashSet<VertexId>,
 ) -> mesh_graph::EdgeLengthCleanup {
     let outcome = mesh_graph.collapse_until_edges_above_min_length_around(
         moved_vertices.iter().copied(),
         min_len_sqr,
         marked_vertices,
+        moved_out,
     );
     super::fill_missing_normals(mesh_graph, marked_vertices.iter().copied());
     outcome

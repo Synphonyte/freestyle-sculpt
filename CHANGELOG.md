@@ -54,11 +54,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.35-1.45x. The merged geometry is unchanged (`sync_marks_only_the_colliders_that_moved`
   pins the property)
 
-  Scoping the cleanup pass itself to the region a merge touched was measured and
-  dropped: mesh-graph's collapse takes whole-mesh boundary and wire-edge snapshots as
-  soon as it collapses one edge and searches the whole boundary for the loops it
-  opened, so a scoped pass cost 2.0 ms against 2.3 ms for a whole-mesh one at 122k
-  halfedges, while adding an iteration per merge
+  Scoping the cleanup pass itself was measured twice and dropped. To the region a merge
+  touched: 2.0 ms scoped against 2.3 ms for a whole-mesh pass at 122,880 halfedges,
+  because that pass costs 2.1 ms before it collapses anything (`halfedges_map` maps
+  every edge) and the merge's region there carried almost all of that work again. To a
+  brush region: 30 passes over the 596-vertex region an erode stroke selects cost
+  52.9 ms scoped against 48.3 ms whole, and left more edges out of band (880 against
+  710) - `run_scoped`'s bookkeeping and the collapse's whole-mesh boundary snapshots are
+  paid either way, and the work scoping can skip is not where the work is
+- Documented why `update_collisions_and_merge` merges one pair per call and re-steps
+  instead of batching the pairs of one collision step. Batching was measured (up to
+  3x on a recorded session: the lasso hole punch replay 125.8 s -> 41.4 s, `cargo test`
+  21 s -> 10.5 s) and rejected: every exclusion rule tried - pairs sharing a vertex,
+  then sharing a one-ring, then what the merge reports as rebuilt - still leaves a weld
+  that depends on the order the collision pairs come back in, which the
+  `weld_order_sweep_stays_watertight` sweep catches as holes (23, 55 and 71 boundary
+  halfedges in three cells) and, in the last case, as a stack overflow
 
 ## [0.12.0] - 2026-09-13
 

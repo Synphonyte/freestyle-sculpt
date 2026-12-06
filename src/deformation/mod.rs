@@ -83,14 +83,16 @@ pub(crate) fn normals_cover_mesh(mesh_graph: &MeshGraph) -> bool {
 /// only way to tell the two apart from outside this function.
 ///
 /// Every iteration cleans the whole mesh, not just the region the last merge touched.
-/// Scoping it was measured and does not pay: as soon as a collapse collapses one edge,
-/// mesh-graph takes whole-mesh snapshots of the boundary and the wire edges and searches
-/// the whole boundary for the loops it opened (`boundary_edge_pairs`,
-/// `wire_edge_pairs`, `opened_boundary_vertices`) - deliberately, because a collapse can
-/// open a hole around vertices it never touched, so the region a merge touched is not the
-/// region the closer has to look at. A scoped pass therefore cost about as much as a
-/// whole-mesh one (2.0 vs 2.3 ms at 122k halfedges) while adding an iteration per merge.
-/// What a merge does cost per mesh size is the collision step around it; that is what
+/// Scoping it (`collapse_selected_*` / `subdivide_selected_*`) was measured twice and does
+/// not pay. Over the two global fixtures it came out level - 2.0 ms scoped against 2.3 ms
+/// whole at 122,880 halfedges - because a whole-mesh collapse pass costs 2.1 ms at that
+/// size before it collapses anything (it maps every edge below the threshold) and the
+/// merge's region there carried almost all of that work again. Over a brush region it came
+/// out behind: 30 passes over the 596-vertex region one erode stroke selects cost 52.9 ms
+/// scoped against 48.3 ms whole, and left 880 edges out of band against 710, because the
+/// scoped path adds `run_scoped`'s bookkeeping and the whole-mesh boundary snapshots the
+/// collapse takes anyway, while the work it can skip is no longer there. What a merge does
+/// cost per mesh size is the collision step around it; that is what
 /// [`TopologyManager::sync_mesh_graph`] keeps incremental.
 pub fn cleanup_mesh(
     mesh_graph: &mut MeshGraph,

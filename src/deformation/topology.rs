@@ -1175,6 +1175,21 @@ impl TopologyManager {
         }
     }
 
+    /// One pair per call, with the collision detection stepped again before the next one.
+    ///
+    /// Merging a batch of pairs off one step was tried and does not hold. A merge rebuilds
+    /// the faces around it, so a second pair from the same candidate list is planned
+    /// against a mesh the first one changed while its collider still sits at the pre-merge
+    /// position. Excluding pairs that share a vertex is not enough (the
+    /// `WELD_ORDER_SEED=3` sweep of the n=8 gap=0.3 cell leaves 23 boundary halfedges),
+    /// excluding their one-rings is not either (seed 10 gap 1.75 and seed 27 gap 0.1 leave
+    /// 55 and 71), and excluding what the merge reports as added on top of that overflows
+    /// the stack in `weld_order_sweep_stays_watertight`'s 32-seed sweep. What batching
+    /// bought, for the record: `cargo test` 21 s -> 10.5 s, the lasso hole punch replay
+    /// 125.8 s -> 41.4 s, the hourglass weld 1.4x - real, but not worth a weld whose
+    /// result depends on the order the collision pairs come back in. The step this was
+    /// after (one whole-mesh step per merge) is [`Self::sync_mesh_graph`]'s to keep
+    /// incremental instead.
     #[instrument(skip_all)]
     pub fn update_collisions_and_merge(
         &mut self,

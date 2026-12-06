@@ -179,7 +179,9 @@ pub fn punch_hole(
             break;
         }
 
-        cleanup_mesh(mesh_graph, params, topology_manager, true);
+        // The punch moves a region this loop tracks, not a set the caller keeps: the merge
+        // iterations have to see the whole mesh anyway.
+        cleanup_mesh(mesh_graph, params, topology_manager, true, None);
         mesh_graph.compute_vertex_normals();
 
         #[cfg(feature = "rerun")]

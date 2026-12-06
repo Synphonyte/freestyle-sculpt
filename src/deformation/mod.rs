@@ -82,25 +82,39 @@ pub(crate) fn normals_cover_mesh(mesh_graph: &MeshGraph) -> bool {
 /// tests, `cleanup_probe` samples the state at those three points, which is the
 /// only way to tell the two apart from outside this function.
 ///
-/// Every iteration cleans the whole mesh, not just the region the last merge touched.
-/// Scoping it (`collapse_selected_*` / `subdivide_selected_*`) was measured twice and does
-/// not pay. Over the two global fixtures it came out level - 2.0 ms scoped against 2.3 ms
-/// whole at 122,880 halfedges - because a whole-mesh collapse pass costs 2.1 ms at that
-/// size before it collapses anything (it maps every edge below the threshold) and the
-/// merge's region there carried almost all of that work again. Over a brush region it came
-/// out behind: 30 passes over the 596-vertex region one erode stroke selects cost 52.9 ms
-/// scoped against 48.3 ms whole, and left 880 edges out of band against 710, because the
-/// scoped path adds `run_scoped`'s bookkeeping and the whole-mesh boundary snapshots the
-/// collapse takes anyway, while the work it can skip is no longer there. What a merge does
-/// cost per mesh size is the collision step around it; that is what
-/// [`TopologyManager::sync_mesh_graph`] keeps incremental.
+/// `moved` is what the caller deformed since the mesh was last in band: `Some(vertices)`
+/// seeds the collapse there instead of measuring every edge of the mesh, `None` says the
+/// caller does not know (it moved everything, or nothing is known about the region).
+///
+/// Only the *first* iteration uses the seeded pass. A merge welds anywhere, and it runs
+/// after the collapse in the same iteration, so the iteration that follows one has to look
+/// at the whole mesh again rather than guess the region that merge touched. That keeps the
+/// common case - one iteration, nothing to merge - local, and leaves the merge path as it
+/// was.
+///
+/// Scoping the collapse this way is new and pays because the passes no longer walk the mesh
+/// for their own bookkeeping: the boundary a collapse opens is recorded where it forms and
+/// the vertex seeds are repaired where they change (mesh-graph 0e186f6, 8ddd600), which was
+/// the reason `collapse_selected_*` lost when it was measured before. Seeding from what the
+/// stroke moved, a brush-region pass costs 0.009 ms per pass against 0.186 ms whole at
+/// 55,680 halfedges, with the same faces removed.
+///
+/// The subdivide half is still whole-mesh, and so is the collision step around the merge
+/// ([`TopologyManager::sync_mesh_graph`] keeps the latter incremental).
 pub fn cleanup_mesh(
     mesh_graph: &mut MeshGraph,
     params: &SculptParams,
     topology_manager: &mut TopologyManager,
     allow_topology_change: bool,
+    moved: Option<&[mesh_graph::VertexId]>,
 ) -> EdgeLengthCleanup {
-    let outcome = cleanup_mesh_inner(mesh_graph, params, topology_manager, allow_topology_change);
+    let outcome = cleanup_mesh_inner(
+        mesh_graph,
+        params,
+        topology_manager,
+        allow_topology_change,
+        moved,
+    );
 
     // This call's answer is also the next caller's answer to "is a whole-mesh pass
     // pointless?" (`TopologyManager::edges_in_band`), so record it once here instead of at
@@ -115,17 +129,19 @@ fn cleanup_mesh_inner(
     params: &SculptParams,
     topology_manager: &mut TopologyManager,
     allow_topology_change: bool,
+    moved: Option<&[mesh_graph::VertexId]>,
 ) -> EdgeLengthCleanup {
     let mut protected_vertices_count = topology_manager.protected_vertices.len();
 
-    for _ in 0..MAX_CLEANUP_ITERATIONS {
+    for iteration in 0..MAX_CLEANUP_ITERATIONS {
         #[cfg(feature = "rerun")]
         mesh_graph.log_rerun();
 
         #[cfg(test)]
         cleanup_probe::record(cleanup_probe::Phase::Entry, mesh_graph);
 
-        // Whole-mesh pass; see the doc comment above for the measurements behind that.
+        // Seeded from what the caller moved, on the first iteration only; see the doc
+        // comment above for why the merge iterations stay whole-mesh.
         #[cfg(feature = "instrumentation")]
         {
             journal::record_step(
@@ -136,11 +152,21 @@ fn cleanup_mesh_inner(
                 &topology_manager.protected_halfedges,
             );
         }
-        let collapse_outcome = topology::collapse_until_edges_above_min_length_with_weld_capture(
-            mesh_graph,
-            params.min_edge_length_squared,
-            &mut topology_manager.protected_vertices,
-        );
+        let collapse_outcome = match moved {
+            Some(moved) if iteration == 0 && !moved.is_empty() => {
+                topology::collapse_around_with_weld_capture(
+                    mesh_graph,
+                    moved,
+                    params.min_edge_length_squared,
+                    &mut topology_manager.protected_vertices,
+                )
+            }
+            _ => topology::collapse_until_edges_above_min_length_with_weld_capture(
+                mesh_graph,
+                params.min_edge_length_squared,
+                &mut topology_manager.protected_vertices,
+            ),
+        };
 
         #[cfg(feature = "instrumentation")]
         {
@@ -288,14 +314,14 @@ mod tests {
         // A fresh manager knows nothing about the mesh.
         assert!(!topology_manager.edges_in_band());
 
-        let outcome = cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false);
+        let outcome = cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false, None);
         assert!(outcome.converged(), "an icosphere is already in band");
         assert!(topology_manager.edges_in_band());
 
         topology_manager.invalidate_edges_in_band();
         assert!(!topology_manager.edges_in_band());
 
-        let outcome = cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false);
+        let outcome = cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false, None);
         assert!(outcome.converged());
         assert!(topology_manager.edges_in_band());
     }

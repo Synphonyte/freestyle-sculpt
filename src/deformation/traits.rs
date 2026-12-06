@@ -218,11 +218,18 @@ pub trait DeformationField {
                 mesh_graph.positions[v_id] = pos + movement * factor;
             }
 
+            // What this step moved: the only vertices whose edges can have gone out of band,
+            // so the collapse cleans this region instead of measuring the whole mesh. A vertex
+            // in the map with weight 0 was selected but not moved; seeding it costs a handful
+            // of length reads and collapses nothing.
+            let moved: Vec<VertexId> = vertex_to_weight.keys().copied().collect();
+
             cleanup_mesh(
                 mesh_graph,
                 &params,
                 topology_manager,
                 self.allow_topology_change(),
+                Some(&moved),
             );
         }
 

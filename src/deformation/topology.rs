@@ -133,6 +133,30 @@ pub(crate) fn collapse_until_edges_above_min_length_with_weld_capture(
     outcome
 }
 
+/// [`collapse_until_edges_above_min_length_around`] with the same normals fill as the
+/// whole-mesh wrapper above.
+///
+/// This is the pass for the vertices a stroke just moved: it measures the edges around them
+/// (and around whatever their collapses touch) instead of every edge of the mesh. It skips
+/// the weld-capture harness deliberately - that one clones the mesh and diffs whole-mesh
+/// boundary sets to cut a replay out of the *global* case, and this is not that case.
+///
+/// [`collapse_until_edges_above_min_length_around`]: mesh_graph::MeshGraph::collapse_until_edges_above_min_length_around
+pub(crate) fn collapse_around_with_weld_capture(
+    mesh_graph: &mut MeshGraph,
+    moved_vertices: &[VertexId],
+    min_len_sqr: f32,
+    marked_vertices: &mut HashSet<VertexId>,
+) -> mesh_graph::EdgeLengthCleanup {
+    let outcome = mesh_graph.collapse_until_edges_above_min_length_around(
+        moved_vertices.iter().copied(),
+        min_len_sqr,
+        marked_vertices,
+    );
+    super::fill_missing_normals(mesh_graph, marked_vertices.iter().copied());
+    outcome
+}
+
 fn collapse_with_weld_capture(
     mesh_graph: &mut MeshGraph,
     min_len_sqr: f32,

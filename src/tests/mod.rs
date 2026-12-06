@@ -231,7 +231,7 @@ fn cleanup_without_topology_change_clears_protected_sets() {
         .protected_halfedges
         .extend(mesh_graph.halfedges.keys());
 
-    cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false);
+    cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false, None);
 
     assert!(topology_manager.protected_vertices.is_empty());
     assert!(topology_manager.protected_halfedges.is_empty());

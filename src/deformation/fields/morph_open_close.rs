@@ -173,7 +173,9 @@ fn apply_phase<M>(
         // Sheets `2 * amount` apart now coincide; merging into that tears holes.
         zip_coincident_sheets(mesh_graph, topology_manager);
 
-        cleanup_mesh(mesh_graph, params, topology_manager, true);
+        // The offset moved every vertex, so a seeded pass would measure the whole mesh
+        // anyway.
+        cleanup_mesh(mesh_graph, params, topology_manager, true, None);
     }
 }
 

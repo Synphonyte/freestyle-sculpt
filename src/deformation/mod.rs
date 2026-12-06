@@ -100,6 +100,22 @@ pub fn cleanup_mesh(
     topology_manager: &mut TopologyManager,
     allow_topology_change: bool,
 ) -> EdgeLengthCleanup {
+    let outcome = cleanup_mesh_inner(mesh_graph, params, topology_manager, allow_topology_change);
+
+    // This call's answer is also the next caller's answer to "is a whole-mesh pass
+    // pointless?" (`TopologyManager::edges_in_band`), so record it once here instead of at
+    // every return below.
+    topology_manager.note_edge_band(outcome.converged());
+
+    outcome
+}
+
+fn cleanup_mesh_inner(
+    mesh_graph: &mut MeshGraph,
+    params: &SculptParams,
+    topology_manager: &mut TopologyManager,
+    allow_topology_change: bool,
+) -> EdgeLengthCleanup {
     let mut protected_vertices_count = topology_manager.protected_vertices.len();
 
     for _ in 0..MAX_CLEANUP_ITERATIONS {
@@ -253,6 +269,90 @@ mod tests {
         );
         assert_eq!(normals[present], sentinel);
         assert!(normals_cover_mesh(&mesh_graph));
+    }
+
+    /// The flag `DeformationField::apply` skips its pre-cleanup on: `false` until a cleanup
+    /// has said something, the last cleanup's verdict after that, and `false` again as soon
+    /// as someone says the mesh changed behind the cleanup's back.
+    #[test]
+    fn the_edge_band_flag_follows_the_last_cleanup() {
+        use mesh_graph::primitives::IcoSphere;
+
+        let mut mesh_graph = MeshGraph::from(IcoSphere {
+            subdivisions: 2,
+            radius: 1.0,
+        });
+        let params = crate::SculptParams::from_mesh_graph(&mesh_graph, 0.0);
+        let mut topology_manager = TopologyManager::new(&mesh_graph, params);
+
+        // A fresh manager knows nothing about the mesh.
+        assert!(!topology_manager.edges_in_band());
+
+        let outcome = cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false);
+        assert!(outcome.converged(), "an icosphere is already in band");
+        assert!(topology_manager.edges_in_band());
+
+        topology_manager.invalidate_edges_in_band();
+        assert!(!topology_manager.edges_in_band());
+
+        let outcome = cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false);
+        assert!(outcome.converged());
+        assert!(topology_manager.edges_in_band());
+    }
+
+    /// `DeformationField::apply` runs its pre-move whole-mesh pass once and then skips it
+    /// while the manager reports the band intact - and runs it again as soon as something
+    /// invalidates that.
+    #[test]
+    fn a_stroke_only_pays_for_the_pre_cleanup_when_the_band_is_in_doubt() {
+        use crate::deformation::cleanup_probe;
+        use crate::deformation::{DeformationField, ErodeDilateDeformation};
+        use crate::ray::Ray;
+        use crate::selectors::{DistanceWithFalloff, SMOOTH_FALLOFF};
+        use glam::Vec3;
+        use mesh_graph::primitives::IcoSphere;
+
+        let mut mesh_graph = MeshGraph::from(IcoSphere {
+            subdivisions: 3,
+            radius: 1.0,
+        });
+        mesh_graph.compute_vertex_normals();
+        let params = crate::SculptParams::from_mesh_graph(&mesh_graph, 0.0);
+        let mut topology_manager = TopologyManager::new(&mesh_graph, params);
+        let selector = DistanceWithFalloff::sphere(0.3, 0.2, SMOOTH_FALLOFF);
+
+        let stroke = |mesh_graph: &mut MeshGraph, topology_manager: &mut TopologyManager| {
+            let hit = Ray {
+                origin: Vec3::new(5.0, 0.0, 0.0),
+                direction: Vec3::NEG_X,
+            }
+            .cast_ray_and_get_face_id(mesh_graph)
+            .unwrap();
+            let mut erode = ErodeDilateDeformation::new(-0.08);
+            erode.on_pointer_move(mesh_graph, hit.point, Some(hit));
+            erode.apply(mesh_graph, &selector, 1.0, params, topology_manager);
+        };
+
+        // A fresh manager does not know whether the mesh is in band, so the first stroke
+        // pays for the pass.
+        assert!(!topology_manager.edges_in_band());
+        let before = cleanup_probe::pre_cleanup_runs();
+        stroke(&mut mesh_graph, &mut topology_manager);
+        assert_eq!(cleanup_probe::pre_cleanup_runs(), before + 1);
+
+        // Now the manager knows it is in band, and nothing has touched the mesh since.
+        assert!(topology_manager.edges_in_band());
+        stroke(&mut mesh_graph, &mut topology_manager);
+        assert_eq!(
+            cleanup_probe::pre_cleanup_runs(),
+            before + 1,
+            "a stroke on an in-band mesh must not pay for the pre-cleanup"
+        );
+
+        // Anything that changes the mesh behind the cleanup's back brings the pass back.
+        topology_manager.invalidate_edges_in_band();
+        stroke(&mut mesh_graph, &mut topology_manager);
+        assert_eq!(cleanup_probe::pre_cleanup_runs(), before + 2);
     }
 
     #[test]

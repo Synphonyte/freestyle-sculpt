@@ -19,6 +19,43 @@ pub struct TopologyManager {
     pub collider_set: ColliderSet,
 
     pub vertex_id_to_collider_handle: HashMap<VertexId, ColliderHandle>,
+
+    /// Whether every edge is inside the length band, as of the last
+    /// [`super::cleanup_mesh`] on this manager. See [`Self::edges_in_band`].
+    edges_in_band: bool,
+}
+
+impl TopologyManager {
+    /// Whether every edge was inside the length band when this manager last ran the
+    /// cleanup, and nothing it knows about has moved a vertex since.
+    ///
+    /// [`super::cleanup_mesh`] maintains this; callers use it to skip a whole-mesh pass
+    /// that could not find anything - `DeformationField::apply` does, once per stroke.
+    /// `false` means "unknown", so a skipped pass costs a needless one, never a missed
+    /// one.
+    ///
+    /// Anything that moves vertices or changes topology *outside* the cleanup must call
+    /// [`Self::invalidate_edges_in_band`], or the next skip is made on a stale answer. That
+    /// costs one stroke: the cleanup at the end of it runs the same whole-mesh pass and
+    /// records its own verdict, so the pass that was skipped is not skipped again.
+    #[inline]
+    pub fn edges_in_band(&self) -> bool {
+        self.edges_in_band
+    }
+
+    /// Records that the mesh changed outside the cleanup, so the next
+    /// [`Self::edges_in_band`] is `false`.
+    #[inline]
+    pub fn invalidate_edges_in_band(&mut self) {
+        self.edges_in_band = false;
+    }
+
+    /// Records a cleanup's verdict for [`Self::edges_in_band`]: `true` when it left every
+    /// edge in band, `false` when it stalled or hit its iteration bound.
+    #[inline]
+    pub(crate) fn note_edge_band(&mut self, in_band: bool) {
+        self.edges_in_band = in_band;
+    }
 }
 
 /// Debug hook for the open weld-hole defect: set `WELD_CAPTURE=1` to have the
@@ -1172,6 +1209,8 @@ impl TopologyManager {
             collider_set,
 
             vertex_id_to_collider_handle,
+            // The mesh may well be outside the band already; only a cleanup can say.
+            edges_in_band: false,
         }
     }
 

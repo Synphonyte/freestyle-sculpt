@@ -62,6 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   52.9 ms scoped against 48.3 ms whole, and left more edges out of band (880 against
   710) - `run_scoped`'s bookkeeping and the collapse's whole-mesh boundary snapshots are
   paid either way, and the work scoping can skip is not where the work is
+- `DeformationField::apply` skips its pre-move whole-mesh pass when the mesh is known to
+  be in band. `TopologyManager` records the last `cleanup_mesh` verdict (`edges_in_band`,
+  with `invalidate_edges_in_band` for anything that moves vertices outside the cleanup),
+  so the pass - a whole collapse and subdivide, 12.5% of a stroke - runs when the band is
+  in doubt instead of on every stroke. Measured over 60 brush strokes on a
+  58,230-halfedge mesh: 597/593/604 ms with the pass against 526/510/524 ms without,
+  13.1%. `the_edge_band_flag_follows_the_last_cleanup` and
+  `a_stroke_only_pays_for_the_pre_cleanup_when_the_band_is_in_doubt` pin it; an app that
+  moves vertices without invalidating costs one stroke, whose own cleanup records the
+  verdict so the skip does not repeat
 - Documented why `update_collisions_and_merge` merges one pair per call and re-steps
   instead of batching the pairs of one collision step. Batching was measured (up to
   3x on a recorded session: the lasso hole punch replay 125.8 s -> 41.4 s, `cargo test`

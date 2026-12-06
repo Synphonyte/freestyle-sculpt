@@ -36,6 +36,22 @@ pub(crate) enum Phase {
     Merge,
 }
 
+thread_local! {
+    /// Whole-mesh passes `DeformationField::apply` ran before moving anything. A test can
+    /// see from this whether [`TopologyManager::edges_in_band`] let it skip one.
+    static PRE_CLEANUP_RUNS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts one pre-move whole-mesh pass; called from `apply`, tests only.
+pub(crate) fn note_pre_cleanup() {
+    PRE_CLEANUP_RUNS.with(|runs| runs.set(runs.get() + 1));
+}
+
+/// How many pre-move whole-mesh passes have run on this thread so far.
+pub(crate) fn pre_cleanup_runs() -> usize {
+    PRE_CLEANUP_RUNS.with(Cell::get)
+}
+
 /// The structural damage counters of one mesh state, measured in one pass.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sample {

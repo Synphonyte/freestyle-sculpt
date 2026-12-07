@@ -7,7 +7,7 @@ use tracing::{error, instrument, warn};
 
 use crate::{
     SculptParams,
-    deformation::{TopologyManager, cleanup_mesh, normal_offset},
+    deformation::{Change, TopologyManager, cleanup_mesh, normal_offset},
 };
 
 /// Morphological open/close — global mesh operator.
@@ -87,6 +87,7 @@ pub fn morphological_open_close<M>(
         mesh_graph,
         params.min_edge_length_squared,
         &mut topology_manager.protected_vertices,
+        None,
     );
     mesh_graph.subdivide_until_edges_below_max_length(
         params.max_edge_length_squared,
@@ -174,8 +175,8 @@ fn apply_phase<M>(
         zip_coincident_sheets(mesh_graph, topology_manager);
 
         // The offset moved every vertex, so a seeded pass would measure the whole mesh
-        // anyway.
-        cleanup_mesh(mesh_graph, params, topology_manager, true, None);
+        // anyway, and the collider sync has nothing narrower to visit.
+        cleanup_mesh(mesh_graph, params, topology_manager, true, Change::Unknown);
     }
 }
 

@@ -7,7 +7,7 @@ use tracing::{error, instrument, warn};
 
 #[cfg(feature = "instrumentation")]
 use crate::deformation::journal::{self};
-use crate::deformation::{TopologyManager, cleanup_mesh};
+use crate::deformation::{Change, TopologyManager, cleanup_mesh};
 use crate::selectors::WeightedSelection;
 use crate::{ray::FaceIntersection, selectors::MeshSelector};
 
@@ -173,6 +173,7 @@ pub trait DeformationField {
                 mesh_graph,
                 params.min_edge_length_squared,
                 &mut topology_manager.protected_vertices,
+                None,
             );
 
             #[cfg(feature = "instrumentation")]
@@ -229,7 +230,7 @@ pub trait DeformationField {
                 &params,
                 topology_manager,
                 self.allow_topology_change(),
-                Some(&moved),
+                Change::Local(&moved),
             );
         }
 

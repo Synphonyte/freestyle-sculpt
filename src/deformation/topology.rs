@@ -119,11 +119,19 @@ pub(crate) fn collapse_until_edges_above_min_length_with_weld_capture(
     mesh_graph: &mut MeshGraph,
     min_len_sqr: f32,
     marked_vertices: &mut HashSet<VertexId>,
+    moved_out: Option<&mut HashSet<VertexId>>,
 ) -> mesh_graph::EdgeLengthCleanup {
     let outcome = if weld_capture_enabled() {
         collapse_with_weld_capture(mesh_graph, min_len_sqr, marked_vertices)
     } else {
-        mesh_graph.collapse_until_edges_above_min_length(min_len_sqr, marked_vertices)
+        match moved_out {
+            Some(moved_out) => mesh_graph.collapse_until_edges_above_min_length_reporting(
+                min_len_sqr,
+                marked_vertices,
+                moved_out,
+            ),
+            None => mesh_graph.collapse_until_edges_above_min_length(min_len_sqr, marked_vertices),
+        }
     };
 
     // The collapse's manifold repair can add vertices, without normals. They are
@@ -1260,7 +1268,7 @@ impl TopologyManager {
         &mut self,
         mesh_graph: &mut MeshGraph,
         sculpt_params: &SculptParams,
-    ) -> Option<MergeVerticesOneRing> {
+    ) -> Option<(MergeVerticesOneRing, [VertexId; 2])> {
         #[cfg(feature = "rerun")]
         self.log_rerun();
 
@@ -1568,7 +1576,9 @@ impl TopologyManager {
                 // without normals; keep the normals map complete.
                 super::fill_missing_normals(mesh_graph, merged.added_vertices.iter().copied());
 
-                return Some(merged);
+                // The pair goes back with the result: it and the vertices the repair created are
+                // the only ones whose colliders this merge can have made stale.
+                return Some((merged, [v_id1, v_id2]));
             }
         }
 
@@ -1586,7 +1596,68 @@ impl TopologyManager {
     /// and the narrow-phase pairs of exactly the modified colliders; marking all of
     /// them every time turns each merge into a whole-mesh collision step. The comparison
     /// costs one read per vertex, the write it avoids costs the whole mesh.
-    pub fn sync_mesh_graph(&mut self, mesh_graph: &MeshGraph, sculpt_params: &SculptParams) {
+    ///
+    /// `dirty` is that "actually moved" set: the vertices the caller's ops reported moving or
+    /// creating since the last sync. With it the walk is over those few vertices instead of
+    /// every vertex of the mesh, which is what made a cleanup iteration cost O(mesh) even when
+    /// it touched three vertices. `None` walks everything - the answer still has to be right
+    /// for a caller that does not know what changed.
+    ///
+    /// `reconcile` makes the call unconditional again: after the cheap pass over `dirty` it
+    /// walks the mesh, fixes any collider the reports missed, creates the ones missing for a
+    /// live vertex and drops the ones naming a dead one. It costs one walk of the mesh, so
+    /// callers pass it once per cleanup rather than per iteration - an unreported collider is
+    /// harmless in between (the collision hooks re-check liveness and connectivity before
+    /// merging), it only costs a broad-phase box in the wrong place.
+    pub fn sync_mesh_graph(
+        &mut self,
+        mesh_graph: &MeshGraph,
+        sculpt_params: &SculptParams,
+        dirty: Option<&HashSet<VertexId>>,
+        reconcile: bool,
+    ) {
+        match dirty {
+            None => self.sync_all_colliders(mesh_graph, sculpt_params),
+            Some(dirty) => {
+                for &vertex_id in dirty {
+                    self.sync_collider(mesh_graph, sculpt_params, vertex_id);
+                }
+            }
+        }
+        if reconcile {
+            self.sync_all_colliders(mesh_graph, sculpt_params);
+            self.drop_dead_colliders(mesh_graph);
+        }
+    }
+
+    /// One vertex's collider: created if the vertex is new, moved if it moved.
+    fn sync_collider(
+        &mut self,
+        mesh_graph: &MeshGraph,
+        sculpt_params: &SculptParams,
+        vertex_id: VertexId,
+    ) {
+        let Some(&position) = mesh_graph.positions.get(vertex_id) else {
+            // Reported by an op that then destroyed it; `drop_dead_colliders` catches the
+            // collider if one exists.
+            return;
+        };
+        match self.vertex_id_to_collider_handle.entry(vertex_id) {
+            Entry::Occupied(entry) => {
+                let collider_handle = *entry.get();
+                if self.collider_set[collider_handle].translation() != position {
+                    self.collider_set[collider_handle].set_translation(position);
+                }
+            }
+            Entry::Vacant(entry) => {
+                let collider =
+                    Self::create_collider(sculpt_params, vertex_id).translation(position);
+                entry.insert(self.collider_set.insert(collider));
+            }
+        }
+    }
+
+    fn sync_all_colliders(&mut self, mesh_graph: &MeshGraph, sculpt_params: &SculptParams) {
         for (vertex_id, &position) in mesh_graph.positions.iter() {
             match self.vertex_id_to_collider_handle.entry(vertex_id) {
                 Entry::Occupied(entry) => {
@@ -1602,7 +1673,10 @@ impl TopologyManager {
                 }
             }
         }
+    }
 
+    /// Drops the colliders of vertices that no longer exist.
+    fn drop_dead_colliders(&mut self, mesh_graph: &MeshGraph) {
         let mut removed_vertices = Vec::new();
         for (&vertex_id, &collider_handle) in self.vertex_id_to_collider_handle.iter() {
             if !mesh_graph.vertices.contains_key(vertex_id) {
@@ -1714,6 +1788,11 @@ mod tests {
     /// That flag is what makes rapier redo a collider's AABB and its narrow-phase pairs
     /// in the next step, so marking all of them turns every merge into a whole-mesh
     /// collision step - the cost this test exists to keep out.
+    ///
+    /// The `dirty` half is the other cost: with it the walk is over the vertices an op
+    /// reported, not over the mesh. Both are pinned here - the second by a vertex that moved
+    /// without being reported, which must keep its old collider position until a whole-mesh
+    /// sync puts it right.
     #[test]
     fn sync_marks_only_the_colliders_that_moved() {
         let mut mesh_graph = MeshGraph::from(IcoSphere {
@@ -1727,7 +1806,7 @@ mod tests {
         step(&mut topology_manager, &mesh_graph);
 
         // Nothing moved: nothing may be marked.
-        topology_manager.sync_mesh_graph(&mesh_graph, &params);
+        topology_manager.sync_mesh_graph(&mesh_graph, &params, None, true);
         assert!(
             topology_manager.collider_set.take_modified().is_empty(),
             "a sync without a moved vertex marked colliders modified"
@@ -1736,11 +1815,29 @@ mod tests {
         // A moved vertex marks its own collider, and only that one.
         let moved = mesh_graph.vertices.keys().next().unwrap();
         mesh_graph.positions[moved] += glam::Vec3::X * 0.05;
-        topology_manager.sync_mesh_graph(&mesh_graph, &params);
+        let dirty: HashSet<VertexId> = [moved].into_iter().collect();
+        topology_manager.sync_mesh_graph(&mesh_graph, &params, Some(&dirty), false);
         let modified = topology_manager.collider_set.take_modified();
         assert_eq!(
             &modified[..],
             &[topology_manager.vertex_id_to_collider_handle[&moved]]
+        );
+
+        // A vertex that moved without being reported keeps its old collider, and a whole-mesh
+        // sync is what fixes it: that is the price of the shortcut, so it has to be observable.
+        let unreported = mesh_graph.vertices.keys().nth(1).unwrap();
+        let stale = topology_manager.vertex_id_to_collider_handle[&unreported];
+        mesh_graph.positions[unreported] += glam::Vec3::Y * 0.05;
+        topology_manager.sync_mesh_graph(&mesh_graph, &params, Some(&HashSet::default()), false);
+        assert_ne!(
+            topology_manager.collider_set[stale].translation(),
+            mesh_graph.positions[unreported],
+            "an unreported move was synced anyway"
+        );
+        topology_manager.sync_mesh_graph(&mesh_graph, &params, None, false);
+        assert_eq!(
+            topology_manager.collider_set[stale].translation(),
+            mesh_graph.positions[unreported]
         );
 
         // A vertex that appears gets a collider where it is, not one at the origin that a
@@ -1748,7 +1845,8 @@ mod tests {
         let added = mesh_graph.vertices.insert(Vertex::default());
         let position = glam::Vec3::new(0.5, -0.25, 0.75);
         mesh_graph.positions.insert(added, position);
-        topology_manager.sync_mesh_graph(&mesh_graph, &params);
+        let dirty: HashSet<VertexId> = [added].into_iter().collect();
+        topology_manager.sync_mesh_graph(&mesh_graph, &params, Some(&dirty), false);
         let handle = topology_manager.vertex_id_to_collider_handle[&added];
         assert_eq!(
             topology_manager.collider_set[handle].translation(),
@@ -1758,7 +1856,7 @@ mod tests {
         // A vertex that went away loses its collider and its mapping.
         mesh_graph.vertices.remove(added);
         mesh_graph.positions.remove(added);
-        topology_manager.sync_mesh_graph(&mesh_graph, &params);
+        topology_manager.sync_mesh_graph(&mesh_graph, &params, None, true);
         assert!(
             !topology_manager
                 .vertex_id_to_collider_handle

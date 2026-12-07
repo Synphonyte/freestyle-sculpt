@@ -83,9 +83,10 @@ pub(crate) fn normals_cover_mesh(mesh_graph: &MeshGraph) -> bool {
 /// tests, `cleanup_probe` samples the state at those three points, which is the
 /// only way to tell the two apart from outside this function.
 ///
-/// `moved` is what the caller deformed since the mesh was last in band: `Some(vertices)`
-/// seeds the collapse there instead of measuring every edge of the mesh, `None` says the
-/// caller does not know (it moved everything, or nothing is known about the region).
+/// `change` is what the caller deformed since the mesh was last in band, and whether that
+/// patch is local; see [`Change`]. A local change seeds the passes there instead of measuring
+/// every edge of the mesh, and any change the caller knows about lets the collider sync visit
+/// only those vertices instead of all of them.
 ///
 /// Only the *first* iteration uses the seeded pass. A merge welds anywhere, and it runs
 /// after the collapse in the same iteration, so the iteration that follows one has to look
@@ -110,6 +111,42 @@ pub(crate) fn normals_cover_mesh(mesh_graph: &MeshGraph) -> bool {
 /// 0.037 ms seeded on a 55,680-halfedge grid, for a stroke that stretches one vertex, with the
 /// same 18 halfedges added by both.
 ///
+/// What the caller changed since the mesh was last in band, and how far it reaches.
+///
+/// The two questions are separate: the collider sync only has to visit the vertices that
+/// changed, which is true for any caller that knows them, while seeding the passes is only a
+/// win when the change is a local patch - a band dragged across the mesh (a punch) would be
+/// seeded with a large set and the whole-mesh pass after a merge would redo the work.
+#[derive(Debug, Clone, Copy)]
+pub enum Change<'a> {
+    /// Nothing known - the caller moved everything, or the change happened elsewhere. Both
+    /// passes and the collider sync run whole-mesh.
+    Unknown,
+    /// A local patch: seed both passes there, and sync only the colliders that moved.
+    Local(&'a [mesh_graph::VertexId]),
+    /// A change that reaches across the mesh: the passes stay whole-mesh, but the collider
+    /// sync still only visits what changed.
+    Wide(&'a [mesh_graph::VertexId]),
+}
+
+impl<'a> Change<'a> {
+    /// The vertices the caller changed, if it knows them: what the collider sync visits.
+    fn changed(self) -> Option<&'a [mesh_graph::VertexId]> {
+        match self {
+            Self::Unknown => None,
+            Self::Local(vertices) | Self::Wide(vertices) => Some(vertices),
+        }
+    }
+
+    /// The vertices the passes may be seeded with, or `None` for a whole-mesh pass.
+    fn seed(self) -> Option<&'a [mesh_graph::VertexId]> {
+        match self {
+            Self::Local(vertices) => Some(vertices),
+            Self::Unknown | Self::Wide(_) => None,
+        }
+    }
+}
+
 /// The collision step around the merge stays whole-mesh;
 /// [`TopologyManager::sync_mesh_graph`] keeps it incremental.
 pub fn cleanup_mesh(
@@ -117,14 +154,14 @@ pub fn cleanup_mesh(
     params: &SculptParams,
     topology_manager: &mut TopologyManager,
     allow_topology_change: bool,
-    moved: Option<&[mesh_graph::VertexId]>,
+    change: Change<'_>,
 ) -> EdgeLengthCleanup {
     let outcome = cleanup_mesh_inner(
         mesh_graph,
         params,
         topology_manager,
         allow_topology_change,
-        moved,
+        change,
     );
 
     // This call's answer is also the next caller's answer to "is a whole-mesh pass
@@ -140,9 +177,14 @@ fn cleanup_mesh_inner(
     params: &SculptParams,
     topology_manager: &mut TopologyManager,
     allow_topology_change: bool,
-    moved: Option<&[mesh_graph::VertexId]>,
+    change: Change<'_>,
 ) -> EdgeLengthCleanup {
     let mut protected_vertices_count = topology_manager.protected_vertices.len();
+
+    // The vertices whose colliders this cleanup has to revisit, accumulated across iterations:
+    // the caller's change, then each merge's pair and added vertices.
+    let mut dirty: HashSet<mesh_graph::VertexId> = HashSet::default();
+    dirty.extend(change.changed().unwrap_or_default().iter().copied());
 
     for iteration in 0..MAX_CLEANUP_ITERATIONS {
         #[cfg(feature = "rerun")]
@@ -168,25 +210,36 @@ fn cleanup_mesh_inner(
         // subdivision below has to be seeded where the collapse worked too, or an edge it
         // pushed past `max_length` is never split.
         let mut cleaned: Vec<mesh_graph::VertexId> = Vec::new();
-        let collapse_outcome = match moved {
-            Some(moved) if iteration == 0 && !moved.is_empty() => {
+        // Every vertex the collapse moved or created, whichever variant ran: the sync has to
+        // revisit exactly those colliders.
+        let mut collapse_touched: HashSet<mesh_graph::VertexId> = HashSet::default();
+        let collapse_outcome = match change.seed() {
+            Some(seeded) if iteration == 0 && !seeded.is_empty() => {
                 let mut collapse_moved: HashSet<mesh_graph::VertexId> = HashSet::default();
                 let outcome = topology::collapse_around_with_weld_capture(
                     mesh_graph,
-                    moved,
+                    seeded,
                     params.min_edge_length_squared,
                     &mut topology_manager.protected_vertices,
                     &mut collapse_moved,
                 );
-                cleaned.extend(moved.iter().copied());
-                cleaned.extend(collapse_moved);
+                cleaned.extend(seeded.iter().copied());
+                collapse_touched.extend(collapse_moved);
                 outcome
             }
-            _ => topology::collapse_until_edges_above_min_length_with_weld_capture(
-                mesh_graph,
-                params.min_edge_length_squared,
-                &mut topology_manager.protected_vertices,
-            ),
+            _ => {
+                let mut whole_mesh_moved: HashSet<mesh_graph::VertexId> = HashSet::default();
+                let outcome = topology::collapse_until_edges_above_min_length_with_weld_capture(
+                    mesh_graph,
+                    params.min_edge_length_squared,
+                    &mut topology_manager.protected_vertices,
+                    Some(&mut whole_mesh_moved),
+                );
+                // A whole-mesh pass reports too: its survivors moved and its cleanups split
+                // vertices, so the sync has to revisit exactly those, not the mesh.
+                collapse_touched.extend(whole_mesh_moved);
+                outcome
+            }
         };
 
         #[cfg(feature = "instrumentation")]
@@ -199,35 +252,66 @@ fn cleanup_mesh_inner(
                 &topology_manager.protected_halfedges,
             );
         }
+        let mut created_vertices: HashSet<mesh_graph::VertexId> = HashSet::default();
         let subdivide_outcome = if cleaned.is_empty() {
             mesh_graph.subdivide_until_edges_below_max_length(
                 params.max_edge_length_squared,
                 &mut topology_manager.protected_halfedges,
-                &mut topology_manager.protected_vertices,
+                &mut created_vertices,
             )
         } else {
             mesh_graph.subdivide_until_edges_below_max_length_around(
                 cleaned.iter().copied(),
                 params.max_edge_length_squared,
                 &mut topology_manager.protected_halfedges,
-                &mut topology_manager.protected_vertices,
+                &mut created_vertices,
             )
         };
+        // The created vertices stay out of later merges, as when they went into that set
+        // directly; they are also this iteration's answer to "which colliders are new".
+        topology_manager
+            .protected_vertices
+            .extend(created_vertices.iter().copied());
+        topology_manager
+            .protected_vertices
+            .retain(|v_id| mesh_graph.vertices.contains_key(*v_id));
 
         #[cfg(test)]
         cleanup_probe::record(cleanup_probe::Phase::Cleanup, mesh_graph);
 
         if allow_topology_change {
-            topology_manager.sync_mesh_graph(mesh_graph, params);
+            // Which colliders this iteration can have made stale: what the collapse reported
+            // moving, the vertices the subdivision created, and (accumulated in `dirty`) the
+            // caller's change and every merge's pair and added vertices.
+            //
+            // The set is only known to be complete when the caller vouched for its change;
+            // otherwise the first iteration syncs every collider.
+            dirty.extend(cleaned.iter().copied());
+            dirty.extend(collapse_touched.iter().copied());
+            dirty.extend(created_vertices.iter().copied());
+            dirty.retain(|v_id| mesh_graph.vertices.contains_key(*v_id));
+            let known = iteration > 0 || change.changed().is_some();
+            // The reconcile walks the mesh, so it runs once per cleanup and fixes anything the
+            // reports above missed.
+            topology_manager.sync_mesh_graph(
+                mesh_graph,
+                params,
+                known.then_some(&dirty),
+                iteration == 0,
+            );
 
-            if topology_manager
-                .update_collisions_and_merge(mesh_graph, params)
-                .is_none()
-            {
+            let Some((merged, pair)) =
+                topology_manager.update_collisions_and_merge(mesh_graph, params)
+            else {
                 // No more sheets to merge. Report whether the last pass also left the
                 // edge lengths in band, which is a separate question from merging.
                 return combine(collapse_outcome, subdivide_outcome);
-            }
+            };
+            // The next iteration's sync starts from these: the welded pair and what the
+            // merge's repair created.
+            dirty.extend(pair);
+            dirty.extend(merged.added_vertices.iter().copied());
+            dirty.retain(|v_id| mesh_graph.vertices.contains_key(*v_id));
 
             #[cfg(test)]
             cleanup_probe::record(cleanup_probe::Phase::Merge, mesh_graph);
@@ -344,14 +428,26 @@ mod tests {
         // A fresh manager knows nothing about the mesh.
         assert!(!topology_manager.edges_in_band());
 
-        let outcome = cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false, None);
+        let outcome = cleanup_mesh(
+            &mut mesh_graph,
+            &params,
+            &mut topology_manager,
+            false,
+            Change::Unknown,
+        );
         assert!(outcome.converged(), "an icosphere is already in band");
         assert!(topology_manager.edges_in_band());
 
         topology_manager.invalidate_edges_in_band();
         assert!(!topology_manager.edges_in_band());
 
-        let outcome = cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false, None);
+        let outcome = cleanup_mesh(
+            &mut mesh_graph,
+            &params,
+            &mut topology_manager,
+            false,
+            Change::Unknown,
+        );
         assert!(outcome.converged());
         assert!(topology_manager.edges_in_band());
     }

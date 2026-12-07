@@ -1,6 +1,6 @@
 use crate::hash::HashSet;
 use glam::{Mat4, Vec3, Vec3Swizzles};
-use mesh_graph::{MeshGraph, Polygon2};
+use mesh_graph::{MeshGraph, Polygon2, VertexId};
 use parry3d::bounding_volume::Aabb;
 use tracing::{error, instrument, warn};
 
@@ -8,7 +8,7 @@ use tracing::{error, instrument, warn};
 use crate::deformation::journal::{self};
 use crate::{
     SculptParams,
-    deformation::{TopologyManager, cleanup_mesh, normal_offset},
+    deformation::{Change, TopologyManager, cleanup_mesh, normal_offset},
 };
 
 /// Punches a hole with the given shape projected from the camera.
@@ -69,6 +69,7 @@ pub fn punch_hole(
         mesh_graph,
         params.min_edge_length_squared,
         &mut topology_manager.protected_vertices,
+        None,
     );
 
     #[cfg(feature = "instrumentation")]
@@ -133,6 +134,10 @@ pub fn punch_hole(
         );
 
         let mut changed = false;
+        // The vertices this iteration displaced: the collider sync only has to visit those, and
+        // the punch knows all of them. It is a band across the mesh rather than a patch, so the
+        // passes stay whole-mesh (`Change::Wide`).
+        let mut moved: Vec<VertexId> = Vec::new();
 
         for v_id in vertex_ids {
             let Some(pos) = mesh_graph.positions.get(v_id) else {
@@ -169,6 +174,7 @@ pub fn punch_hole(
                 }
                 // already checked for existence above
                 mesh_graph.positions[v_id] += move_vec;
+                moved.push(v_id);
 
                 changed = true;
             }
@@ -179,13 +185,18 @@ pub fn punch_hole(
             break;
         }
 
-        // Whole mesh on purpose: the punch drags a band of vertices through the surface, so
-        // its region is a band across the mesh rather than a local patch, and the merge
-        // iterations that follow see the whole mesh anyway. Seeding it with the vertices this
-        // iteration displaced was measured and is a loss - the ten recorded replays went from
-        // 39.8 s to 44.5 s, because the seeded first iteration only defers work the whole-mesh
-        // iteration after the merge then does again.
-        cleanup_mesh(mesh_graph, params, topology_manager, true, None);
+        // The passes stay whole-mesh on purpose: the punch drags a band of vertices through the
+        // surface, so its region is a band rather than a local patch. Seeding them with what
+        // this iteration displaced was measured and is a loss - the ten recorded replays went
+        // from 39.8 s to 44.5 s. The collider sync still gets the set, which is where the
+        // per-iteration cost actually is.
+        cleanup_mesh(
+            mesh_graph,
+            params,
+            topology_manager,
+            true,
+            Change::Wide(&moved),
+        );
         mesh_graph.compute_vertex_normals();
 
         #[cfg(feature = "rerun")]

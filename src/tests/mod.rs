@@ -231,7 +231,13 @@ fn cleanup_without_topology_change_clears_protected_sets() {
         .protected_halfedges
         .extend(mesh_graph.halfedges.keys());
 
-    cleanup_mesh(&mut mesh_graph, &params, &mut topology_manager, false, None);
+    cleanup_mesh(
+        &mut mesh_graph,
+        &params,
+        &mut topology_manager,
+        false,
+        crate::deformation::Change::Unknown,
+    );
 
     assert!(topology_manager.protected_vertices.is_empty());
     assert!(topology_manager.protected_halfedges.is_empty());
@@ -665,4 +671,82 @@ fn geodesic_selection_does_not_cross_a_gap() {
             .any(|v_id| mesh_graph.positions.get(*v_id).is_some_and(|p| p.z < 0.05)),
         "the fixture is not discriminating: the Euclidean selector did not reach the other arm"
     );
+}
+
+/// The incremental collider sync must leave exactly the state the whole-mesh one does.
+///
+/// `sync_mesh_graph` visits only the vertices an op reported changing. A vertex it misses keeps
+/// a collider at its old position, and the collision step then sees a surface that is not the
+/// mesh's - which is how a weld ends up fusing the wrong pair. The check is the whole-mesh
+/// answer: every live vertex's collider sits at its vertex's position, and no collider names a
+/// vertex that is gone.
+fn assert_colliders_match_mesh(
+    mesh_graph: &MeshGraph,
+    topology_manager: &crate::deformation::TopologyManager,
+) {
+    for (vertex_id, &position) in mesh_graph.positions.iter() {
+        let handle = topology_manager
+            .vertex_id_to_collider_handle
+            .get(&vertex_id)
+            .unwrap_or_else(|| panic!("no collider for live vertex {vertex_id:?}"));
+        let collider = &topology_manager.collider_set[*handle];
+        assert_eq!(
+            collider.translation(),
+            position,
+            "collider of {vertex_id:?} is at {:?}, vertex at {position:?}",
+            collider.translation()
+        );
+    }
+    for &vertex_id in topology_manager.vertex_id_to_collider_handle.keys() {
+        assert!(
+            mesh_graph.vertices.contains_key(vertex_id),
+            "collider left behind for dead vertex {vertex_id:?}"
+        );
+    }
+}
+
+/// A stroke reports what it moved (`Change::Local`), so the sync only visits those - and the
+/// collider state still matches the mesh exactly, which is the invariant the collision step and
+/// therefore every weld depends on.
+#[test]
+fn deform_keeps_colliders_on_the_mesh() {
+    use crate::deformation::{Change, TopologyManager, cleanup_mesh};
+    use glam::Vec3;
+    use mesh_graph::primitives::IcoSphere;
+
+    for (label, change_is_local) in [("local", true), ("wide", false)] {
+        let mut mesh_graph = MeshGraph::from(IcoSphere {
+            subdivisions: 3,
+            radius: 1.0,
+        });
+        mesh_graph.compute_vertex_normals();
+        mesh_graph.rebuild_bvh();
+        let params = SculptParams::from_mesh_graph_with_factor(&mesh_graph, 0.1, 1.5);
+        let mut topology_manager = TopologyManager::new(&mesh_graph, params);
+
+        // A stroke: pull a patch of vertices inwards, which is what makes edges short.
+        let moved: Vec<_> = mesh_graph.vertices.keys().take(40).collect();
+        for &vertex_id in &moved {
+            mesh_graph.positions[vertex_id] += Vec3::new(0.0, 0.0, -0.15);
+        }
+
+        let change = if change_is_local {
+            Change::Local(&moved)
+        } else {
+            Change::Wide(&moved)
+        };
+        cleanup_mesh(
+            &mut mesh_graph,
+            &params,
+            &mut topology_manager,
+            true,
+            change,
+        );
+
+        assert_colliders_match_mesh(&mesh_graph, &topology_manager);
+        assert!(
+            !topology_manager.vertex_id_to_collider_handle.is_empty(),
+            "[{label}] no colliders at all - the fixture is vacuous"
+        );
+    }
 }

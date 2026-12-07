@@ -23,6 +23,10 @@ pub struct TopologyManager {
     /// Whether every edge is inside the length band, as of the last
     /// [`super::cleanup_mesh`] on this manager. See [`Self::edges_in_band`].
     edges_in_band: bool,
+
+    /// The band [`Self::edges_in_band`] and the last cleanup's region were about; `None`
+    /// before the first cleanup. A different band voids both.
+    pub(crate) last_edge_band: Option<(f32, f32)>,
 }
 
 impl TopologyManager {
@@ -1245,6 +1249,7 @@ impl TopologyManager {
             vertex_id_to_collider_handle,
             // The mesh may well be outside the band already; only a cleanup can say.
             edges_in_band: false,
+            last_edge_band: None,
         }
     }
 

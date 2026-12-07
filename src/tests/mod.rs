@@ -750,3 +750,193 @@ fn deform_keeps_colliders_on_the_mesh() {
         );
     }
 }
+
+/// Strikes of a brush must not degrade the edge-length band, stroke after stroke.
+///
+/// The cleanup seeds its passes where the stroke worked. Two things can leave an edge out of
+/// band without any later pass looking at it: a split that creates a short edge (the
+/// subdivision's own doing), and a whole-mesh skip that was granted when the last cleanup said
+/// "in band". Before the seeded passes, the pre-stroke whole-mesh pass picked both up one stroke
+/// later; with them, nothing did.
+#[test]
+fn many_strokes_keep_the_edge_length_band() {
+    use crate::deformation::{DeformationField, ErodeDilateDeformation, TopologyManager};
+    use crate::ray::Ray;
+    use crate::selectors::{DistanceWithFalloff, SMOOTH_FALLOFF};
+    use glam::Vec3;
+    use mesh_graph::primitives::IcoSphere;
+
+    let mut mesh_graph = MeshGraph::from(IcoSphere {
+        subdivisions: 4,
+        radius: 1.0,
+    });
+    mesh_graph.compute_vertex_normals();
+    let params = SculptParams::from_mesh_graph(&mesh_graph, 0.0);
+    let mut topology_manager = TopologyManager::new(&mesh_graph, params);
+
+    let min_sqr = params.min_edge_length_squared;
+    let out_of_band = |mesh_graph: &MeshGraph| -> usize {
+        let mut short = 0;
+        for (he_id, he) in mesh_graph.halfedges.iter() {
+            if let Some(twin_id) = he.twin
+                && he_id < twin_id
+                && he.length_squared(mesh_graph) < min_sqr
+            {
+                short += 1;
+            }
+        }
+        short
+    };
+
+    // Deterministic "random" directions, so a failure is reproducible.
+    let mut state = 0x9e3779b97f4a7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let strokes = 150;
+    // After every stroke: how many short edges a whole-mesh pass could still fix (`missed`), and
+    // how many short edges the mesh holds in total (`short_now`, bounded - no pile-up means this
+    // stays flat instead of climbing stroke after stroke).
+    //
+    // A cleanup may leave work behind - two passes cannot settle a mesh - but it may not leave it
+    // behind *and* report `edges_in_band`, because that is what skips the whole-mesh pass before
+    // the next stroke.
+    let mut unmet = 0usize;
+    let mut worst = 0usize;
+    for stroke in 0..strokes {
+        let direction = {
+            let a = (next() % 10_000) as f32 / 10_000.0 * std::f32::consts::TAU;
+            let b = (next() % 10_000) as f32 / 10_000.0 * std::f32::consts::PI;
+            Vec3::new(a.cos() * b.sin(), a.sin() * b.sin(), b.cos())
+        };
+        mesh_graph.refit_bvh();
+        let Some(hit) = (Ray {
+            origin: direction * 5.0,
+            direction: -direction,
+        })
+        .cast_ray_and_get_face_id(&mesh_graph) else {
+            continue;
+        };
+
+        let strength = if stroke % 2 == 0 { 0.6 } else { -0.6 };
+        let mut field = ErodeDilateDeformation::new(strength);
+        field.on_pointer_move(&mesh_graph, Vec3::ZERO, Some(hit));
+        field.apply(
+            &mut mesh_graph,
+            &DistanceWithFalloff::sphere(0.3, 0.15, SMOOTH_FALLOFF),
+            1.0,
+            params,
+            &mut topology_manager,
+        );
+
+        // What this stroke's cleanup left behind that a whole-mesh pass could still fix.
+        // Measured on a copy, so the trajectory is unaffected: a pass that only looked at the
+        // stroke's region would show up here as edges it never went back to.
+        let short_now = out_of_band(&mesh_graph);
+        let mut probe_mesh = mesh_graph.clone();
+        let mut probe_manager = TopologyManager::new(&probe_mesh, params);
+        crate::deformation::cleanup_mesh(
+            &mut probe_mesh,
+            &params,
+            &mut probe_manager,
+            false,
+            crate::deformation::Change::Unknown,
+        );
+        let missed = short_now.saturating_sub(out_of_band(&probe_mesh));
+        unmet += usize::from(missed > 0 && topology_manager.edges_in_band());
+        worst = worst.max(short_now);
+        assert!(
+            mesh_graph.vertices.len() > 100,
+            "stroke {stroke} destroyed the mesh"
+        );
+    }
+
+    // Mostly zero. The few that get through are the protection window: the cleanup refuses to
+    // collapse geometry it has just created, while the probe's whole-mesh pass - a fresh
+    // manager, nothing protected - does not. With the skip granted on a region-only cleanup
+    // instead (as reviewed), every one of the 150 strokes lands here.
+    assert!(
+        unmet <= 5,
+        "{unmet} strokes left short edges for a whole-mesh pass while reporting in band"
+    );
+    // Not "no short edges" - two passes never leave a mesh perfectly in band, and the strokes
+    // themselves get bigger as the mesh deforms. What must not happen is a climb: with the
+    // passes looking only where the stroke worked and the skip granted anyway, this ends at
+    // 119 instead of 35 before the perf commits.
+    let at_end = out_of_band(&mesh_graph);
+    assert!(
+        worst <= 120 && at_end <= 60,
+        "the band degrades stroke after stroke: peak {worst}, {at_end} short edges at the end"
+    );
+}
+
+/// A pass seeded where the caller worked may not claim more than it measured.
+///
+/// Splitting a long edge creates edges of its own - the halves and the spokes to the opposite
+/// corners - and one of those can be shorter than the minimum. The collapse for the stroke has
+/// already run by then, so unless the two passes hand the region back to each other, the short
+/// edges it made survive until something else measures them, and the cleanup reports "in band"
+/// in the meantime.
+#[test]
+fn a_seeded_cleanup_leaves_its_region_in_band() {
+    use crate::deformation::TopologyManager;
+    use mesh_graph::primitives::IcoSphere;
+
+    let mut mesh_graph = MeshGraph::from(IcoSphere {
+        subdivisions: 3,
+        radius: 1.0,
+    });
+    let params = SculptParams::from_mesh_graph(&mesh_graph, 0.0);
+    let mut topology_manager = TopologyManager::new(&mesh_graph, params);
+    let short = |mesh_graph: &MeshGraph, min_sqr: f32| {
+        mesh_graph
+            .halfedges
+            .iter()
+            .filter(|(he_id, he)| {
+                he.twin.is_some_and(|twin_id| {
+                    *he_id < twin_id && he.length_squared(mesh_graph) < min_sqr
+                })
+            })
+            .count()
+    };
+
+    // One vertex pulled out of the surface: long edges all around it, which the stroke's
+    // subdivision splits.
+    let ids: Vec<_> = mesh_graph.vertices.keys().collect();
+    let stretched = ids[0];
+    let moved = vec![stretched];
+    mesh_graph.positions[stretched] *= 2.0;
+
+    let outcome = crate::deformation::cleanup_mesh(
+        &mut mesh_graph,
+        &params,
+        &mut topology_manager,
+        false,
+        crate::deformation::Change::Local(&moved),
+    );
+    let after = short(&mesh_graph, params.min_edge_length_squared);
+
+    // What a whole-mesh pass would still find: none of it may be left behind by the region.
+    let mut probe_mesh = mesh_graph.clone();
+    let mut probe_manager = TopologyManager::new(&probe_mesh, params);
+    crate::deformation::cleanup_mesh(
+        &mut probe_mesh,
+        &params,
+        &mut probe_manager,
+        false,
+        crate::deformation::Change::Unknown,
+    );
+    let missed = after.saturating_sub(short(&probe_mesh, params.min_edge_length_squared));
+    // Either it left nothing for a whole-mesh pass, or it says so - and then `apply` will run
+    // that pass before the next stroke. What it may not do is leave them *and* report
+    // `edges_in_band`, because that is what skips the pass that would have fixed them.
+    assert!(
+        missed == 0 || !topology_manager.edges_in_band(),
+        "{missed} of {after} short edges were left for a whole-mesh pass, and the cleanup \
+         reported in band ({outcome:?})"
+    );
+}

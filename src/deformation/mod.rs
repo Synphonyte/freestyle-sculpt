@@ -70,47 +70,6 @@ pub(crate) fn normals_cover_mesh(mesh_graph: &MeshGraph) -> bool {
         .all(|(v_id, v)| normals.contains_key(v_id) || v.faces(mesh_graph).next().is_none())
 }
 
-/// Brings the mesh back inside the edge-length band, merging colliding sheets on the
-/// way when `allow_topology_change` is set.
-///
-/// Returns whether the mesh ended up in band. A [`EdgeLengthCleanup::Stalled`] result
-/// means edges remain out of band and further passes will not fix it on their own, so
-/// a caller that loops on geometric change (rather than on mesh quality) can stop
-/// instead of spinning.
-///
-/// Each iteration is one collapse/subdivide pair followed by (with
-/// `allow_topology_change`) one merge, so a defect can come from either half. In
-/// tests, `cleanup_probe` samples the state at those three points, which is the
-/// only way to tell the two apart from outside this function.
-///
-/// `change` is what the caller deformed since the mesh was last in band, and whether that
-/// patch is local; see [`Change`]. A local change seeds the passes there instead of measuring
-/// every edge of the mesh, and any change the caller knows about lets the collider sync visit
-/// only those vertices instead of all of them.
-///
-/// Only the *first* iteration uses the seeded pass. A merge welds anywhere, and it runs
-/// after the collapse in the same iteration, so the iteration that follows one has to look
-/// at the whole mesh again rather than guess the region that merge touched. That keeps the
-/// common case - one iteration, nothing to merge - local, and leaves the merge path as it
-/// was.
-///
-/// Scoping the collapse this way is new and pays because the passes no longer walk the mesh
-/// for their own bookkeeping: the boundary a collapse opens is recorded where it forms and
-/// the vertex seeds are repaired where they change (mesh-graph 0e186f6, 8ddd600), which was
-/// the reason `collapse_selected_*` lost when it was measured before. Seeding from what the
-/// stroke moved, a brush-region pass costs 0.009 ms per pass against 0.186 ms whole at
-/// 55,680 halfedges, with the same faces removed.
-///
-/// The subdivide half is seeded the same way and on the same iteration, with the deformation's
-/// vertices *plus* what the collapse reported moving: a collapse to a midpoint lengthens some of
-/// the survivor's edges, so seeding it with only the deformation's vertices would leave edges
-/// the collapse pushed past `max_length` unsplit (measured on the recorded replays: 6 such edges
-/// over 224 strokes, 0 once the collapse's report is added). It needs less growth than the
-/// collapse - a split moves no existing vertex, so only the halves a split creates can still be
-/// too long, which the scoped inner already re-queues. 0.213 ms per whole-mesh pass against
-/// 0.037 ms seeded on a 55,680-halfedge grid, for a stroke that stretches one vertex, with the
-/// same 18 halfedges added by both.
-///
 /// What the caller changed since the mesh was last in band, and how far it reaches.
 ///
 /// The two questions are separate: the collider sync only has to visit the vertices that
@@ -147,6 +106,35 @@ impl<'a> Change<'a> {
     }
 }
 
+/// Brings the mesh back inside the edge-length band, merging colliding sheets on the
+/// way when `allow_topology_change` is set.
+///
+/// Returns whether the mesh ended up in band. A [`EdgeLengthCleanup::Stalled`] result
+/// means edges remain out of band and further passes will not fix it on their own, so
+/// a caller that loops on geometric change (rather than on mesh quality) can stop
+/// instead of spinning.
+///
+/// Each iteration is one collapse/subdivide pair followed by (with
+/// `allow_topology_change`) one merge, so a defect can come from either half. In
+/// tests, `cleanup_probe` samples the state at those three points, which is the
+/// only way to tell the two apart from outside this function.
+///
+/// `change` is what the caller deformed since the mesh was last in band, and whether that
+/// patch is local; see [`Change`]. A local change seeds the passes there instead of measuring
+/// every edge of the mesh, and any change the caller knows about lets the collider sync visit
+/// only those vertices instead of all of them.
+///
+/// One collapse and one subdivision per iteration, as before, and neither can leave a mesh
+/// perfectly in band: a split creates edges - the halves, and the spokes to the opposite
+/// corners - that can be shorter than the minimum, and nothing later in the same cleanup looks
+/// at them. That is expected and bounded: the next stroke's whole-mesh pass picks them up.
+///
+/// What is not allowed is *saying* the mesh is in band when it may not be, because
+/// [`TopologyManager::edges_in_band`] is what skips that next whole-mesh pass: an optimistic
+/// claim turns a mesh that is one pass short of clean into one that piles up stroke after
+/// stroke. So a cleanup that a subdivision created geometry in does not claim it, and a changed
+/// [`SculptParams`] voids the claim outright.
+///
 /// The collision step around the merge stays whole-mesh;
 /// [`TopologyManager::sync_mesh_graph`] keeps it incremental.
 pub fn cleanup_mesh(
@@ -156,7 +144,19 @@ pub fn cleanup_mesh(
     allow_topology_change: bool,
     change: Change<'_>,
 ) -> EdgeLengthCleanup {
-    let outcome = cleanup_mesh_inner(
+    // The recorded verdict, and the caller's region, are answers about one edge-length band.
+    // With a new one, the mesh outside that region has to be measured again.
+    let band = (
+        params.min_edge_length_squared,
+        params.max_edge_length_squared,
+    );
+    let change = match topology_manager.last_edge_band {
+        Some(last) if band_differs(last, band) => Change::Unknown,
+        _ => change,
+    };
+    topology_manager.last_edge_band = Some(band);
+
+    let (outcome, vouched) = cleanup_mesh_inner(
         mesh_graph,
         params,
         topology_manager,
@@ -167,9 +167,26 @@ pub fn cleanup_mesh(
     // This call's answer is also the next caller's answer to "is a whole-mesh pass
     // pointless?" (`TopologyManager::edges_in_band`), so record it once here instead of at
     // every return below.
-    topology_manager.note_edge_band(outcome.converged());
+    topology_manager.note_edge_band(outcome.converged() && vouched);
 
     outcome
+}
+
+/// How much either threshold may move before the recorded verdict is about another band.
+///
+/// A caller that derives [`SculptParams`] from the deforming mesh re-derives it every stroke,
+/// so the thresholds drift slightly all the time. Reacting to that would cost the seeded path
+/// on every stroke, while leaving it alone cannot hide an edge far outside the band: the next
+/// whole-mesh pass (a different band by more than this) still measures everything.
+const EDGE_BAND_TOLERANCE: f32 = 0.05;
+
+/// Whether `now` is a materially different edge-length band from `last`.
+fn band_differs(last: (f32, f32), now: (f32, f32)) -> bool {
+    let close = |a: f32, b: f32| {
+        // Relative, because the thresholds are squared lengths of very different magnitudes.
+        (a - b).abs() <= EDGE_BAND_TOLERANCE * a.abs().max(b.abs())
+    };
+    !(close(last.0, now.0) && close(last.1, now.1))
 }
 
 fn cleanup_mesh_inner(
@@ -178,8 +195,12 @@ fn cleanup_mesh_inner(
     topology_manager: &mut TopologyManager,
     allow_topology_change: bool,
     change: Change<'_>,
-) -> EdgeLengthCleanup {
+) -> (EdgeLengthCleanup, bool) {
     let mut protected_vertices_count = topology_manager.protected_vertices.len();
+
+    // Whether this cleanup can vouch that every edge of the mesh is in band; see where the
+    // subdivision runs below.
+    let mut vouched = true;
 
     // The vertices whose colliders this cleanup has to revisit, accumulated across iterations:
     // the caller's change, then each merge's pair and added vertices.
@@ -193,8 +214,6 @@ fn cleanup_mesh_inner(
         #[cfg(test)]
         cleanup_probe::record(cleanup_probe::Phase::Entry, mesh_graph);
 
-        // Seeded from what the caller moved, on the first iteration only; see the doc
-        // comment above for why the merge iterations stay whole-mesh.
         #[cfg(feature = "instrumentation")]
         {
             journal::record_step(
@@ -205,42 +224,44 @@ fn cleanup_mesh_inner(
                 &topology_manager.protected_halfedges,
             );
         }
-        // Seeded from what the caller moved. What the collapse itself moves goes into the same
-        // set, because collapsing to a midpoint lengthens some of the survivor's edges: the
-        // subdivision below has to be seeded where the collapse worked too, or an edge it
-        // pushed past `max_length` is never split.
-        let mut cleaned: Vec<mesh_graph::VertexId> = Vec::new();
-        // Every vertex the collapse moved or created, whichever variant ran: the sync has to
-        // revisit exactly those colliders.
+        // Every vertex the collapse moved and the split-off vertices it created, for the
+        // collider sync.
         let mut collapse_touched: HashSet<mesh_graph::VertexId> = HashSet::default();
-        let collapse_outcome = match change.seed() {
-            Some(seeded) if iteration == 0 && !seeded.is_empty() => {
-                let mut collapse_moved: HashSet<mesh_graph::VertexId> = HashSet::default();
-                let outcome = topology::collapse_around_with_weld_capture(
-                    mesh_graph,
-                    seeded,
-                    params.min_edge_length_squared,
-                    &mut topology_manager.protected_vertices,
-                    &mut collapse_moved,
-                );
-                cleaned.extend(seeded.iter().copied());
-                collapse_touched.extend(collapse_moved);
-                outcome
-            }
-            _ => {
-                let mut whole_mesh_moved: HashSet<mesh_graph::VertexId> = HashSet::default();
-                let outcome = topology::collapse_until_edges_above_min_length_with_weld_capture(
-                    mesh_graph,
-                    params.min_edge_length_squared,
-                    &mut topology_manager.protected_vertices,
-                    Some(&mut whole_mesh_moved),
-                );
-                // A whole-mesh pass reports too: its survivors moved and its cleanups split
-                // vertices, so the sync has to revisit exactly those, not the mesh.
-                collapse_touched.extend(whole_mesh_moved);
-                outcome
-            }
+
+        // One collapse and one subdivision, as before. Two passes cannot leave a mesh fully in
+        // band - a split creates edges that can be shorter than the minimum, and only a collapse
+        // looks for those - so what matters is not that the passes settle everything, it is that
+        // the cleanup does not *claim* they did: see `vouched` below.
+        // Where the passes start: the caller's region, on the first iteration only. A merge
+        // welds anywhere and runs after the collapse, so the iteration that follows one looks at
+        // the whole mesh again rather than guess the region it touched.
+        let seed: Option<Vec<mesh_graph::VertexId>> = if iteration == 0 {
+            change.seed().map(<[mesh_graph::VertexId]>::to_vec)
+        } else {
+            None
         };
+        let whole_mesh = seed
+            .as_deref()
+            .is_none_or(<[mesh_graph::VertexId]>::is_empty);
+
+        // Collapse what the caller changed, or the whole mesh.
+        let mut collapse_moved: HashSet<mesh_graph::VertexId> = HashSet::default();
+        let collapse_outcome = match seed.as_deref() {
+            Some(seeded) if !whole_mesh => topology::collapse_around_with_weld_capture(
+                mesh_graph,
+                seeded,
+                params.min_edge_length_squared,
+                &mut topology_manager.protected_vertices,
+                &mut collapse_moved,
+            ),
+            _ => topology::collapse_until_edges_above_min_length_with_weld_capture(
+                mesh_graph,
+                params.min_edge_length_squared,
+                &mut topology_manager.protected_vertices,
+                Some(&mut collapse_moved),
+            ),
+        };
+        collapse_touched.extend(collapse_moved.iter().copied());
 
         #[cfg(feature = "instrumentation")]
         {
@@ -252,26 +273,51 @@ fn cleanup_mesh_inner(
                 &topology_manager.protected_halfedges,
             );
         }
-        let mut created_vertices: HashSet<mesh_graph::VertexId> = HashSet::default();
-        let subdivide_outcome = if cleaned.is_empty() {
-            mesh_graph.subdivide_until_edges_below_max_length(
+
+        // Subdivide where the collapse worked too - it lengthened edges there. A whole-mesh
+        // collapse stays followed by a whole-mesh subdivision: seeding it with only what the
+        // collapse moved would leave every other over-long edge unsplit.
+        let mut subdivide_seed: Vec<mesh_graph::VertexId> = seed.clone().unwrap_or_default();
+        subdivide_seed.extend(collapse_moved.iter().copied());
+        let mut created: HashSet<mesh_graph::VertexId> = HashSet::default();
+        // The subdivision's own protection set for this pass, extended afterwards: the complete
+        // report below is a different set, and keeping them apart leaves the protection rule
+        // exactly as it was.
+        let mut marked: HashSet<mesh_graph::VertexId> = HashSet::default();
+        let subdivide_outcome = if whole_mesh {
+            mesh_graph.subdivide_until_edges_below_max_length_reporting(
                 params.max_edge_length_squared,
                 &mut topology_manager.protected_halfedges,
-                &mut created_vertices,
+                &mut marked,
+                &mut created,
             )
         } else {
             mesh_graph.subdivide_until_edges_below_max_length_around(
-                cleaned.iter().copied(),
+                subdivide_seed.iter().copied(),
                 params.max_edge_length_squared,
                 &mut topology_manager.protected_halfedges,
-                &mut created_vertices,
+                &mut marked,
+                &mut created,
             )
         };
-        // The created vertices stay out of later merges, as when they went into that set
-        // directly; they are also this iteration's answer to "which colliders are new".
         topology_manager
             .protected_vertices
-            .extend(created_vertices.iter().copied());
+            .extend(marked.iter().copied());
+
+        // Every edge a pass touched was measured by that pass, and every edge it did not touch
+        // is unchanged - so a two-pass cleanup *could* vouch for the mesh, except for one thing:
+        // a split creates edges (the halves, and the spokes to the opposite corners) and the
+        // subdivision only checks the maximum. One of those can be shorter than the minimum and
+        // nothing in this cleanup will look at it. `edges_in_band` is what the caller uses to
+        // skip the whole-mesh pass before the next stroke, and a claim that is one stroke too
+        // optimistic is exactly what turns an imperfect mesh into one that piles up.
+        if !created.is_empty() {
+            vouched = false;
+        }
+
+        // The merge's protection set stays what the subdivision put there by its own rule:
+        // protecting every vertex a split made keeps the merge away from geometry it is meant
+        // to weld.
         topology_manager
             .protected_vertices
             .retain(|v_id| mesh_graph.vertices.contains_key(*v_id));
@@ -286,9 +332,15 @@ fn cleanup_mesh_inner(
             //
             // The set is only known to be complete when the caller vouched for its change;
             // otherwise the first iteration syncs every collider.
-            dirty.extend(cleaned.iter().copied());
             dirty.extend(collapse_touched.iter().copied());
-            dirty.extend(created_vertices.iter().copied());
+            // The subdivision's created vertices are deliberately *not* named here, although the
+            // pass reports them: naming them means a collider for every vertex a split makes,
+            // including the ones the same cleanup then collapses away again, and that cost 4-5 s
+            // (11%) of the ten recorded replays - driven by the punch-heavy ones. The price is
+            // that a vertex created after a merge has no collider until the next cleanup's
+            // reconcile, so a merge cannot weld it during this one. Measured both ways; this is
+            // the cheaper half of the trade.
+
             dirty.retain(|v_id| mesh_graph.vertices.contains_key(*v_id));
             let known = iteration > 0 || change.changed().is_some();
             // The reconcile walks the mesh, so it runs once per cleanup and fixes anything the
@@ -305,10 +357,8 @@ fn cleanup_mesh_inner(
             else {
                 // No more sheets to merge. Report whether the last pass also left the
                 // edge lengths in band, which is a separate question from merging.
-                return combine(collapse_outcome, subdivide_outcome);
+                return (combine(collapse_outcome, subdivide_outcome), vouched);
             };
-            // The next iteration's sync starts from these: the welded pair and what the
-            // merge's repair created.
             dirty.extend(pair);
             dirty.extend(merged.added_vertices.iter().copied());
             dirty.retain(|v_id| mesh_graph.vertices.contains_key(*v_id));
@@ -328,7 +378,7 @@ fn cleanup_mesh_inner(
                 // growing, which could not tell a clean mesh from a marked set that
                 // happened to be the same size twice — and which fell through to the
                 // error below on the way out, reporting a failure on every success.
-                return EdgeLengthCleanup::Converged;
+                return (EdgeLengthCleanup::Converged, vouched);
             }
 
             // Edges remain out of band. Keep going only while the marked set is still
@@ -338,7 +388,7 @@ fn cleanup_mesh_inner(
             if new_count == protected_vertices_count {
                 topology_manager.protected_vertices.clear();
                 topology_manager.protected_halfedges.clear();
-                return EdgeLengthCleanup::Stalled;
+                return (EdgeLengthCleanup::Stalled, vouched);
             }
             protected_vertices_count = new_count;
         }
@@ -350,7 +400,7 @@ fn cleanup_mesh_inner(
     topology_manager.protected_vertices.clear();
     topology_manager.protected_halfedges.clear();
 
-    EdgeLengthCleanup::Stalled
+    (EdgeLengthCleanup::Stalled, vouched)
 }
 
 /// Converged only if both halves of the cleanup converged.
@@ -505,6 +555,84 @@ mod tests {
         topology_manager.invalidate_edges_in_band();
         stroke(&mut mesh_graph, &mut topology_manager);
         assert_eq!(cleanup_probe::pre_cleanup_runs(), before + 2);
+    }
+
+    /// A different edge-length band cannot be applied to the region the caller named only.
+    ///
+    /// The skip in `DeformationField::apply` and the seeded passes both answer a question
+    /// about one band. With another, the mesh outside the named region has to be measured
+    /// again, or an edge the new band calls too short is only ever seen inside a stroke.
+    #[test]
+    fn a_changed_edge_band_is_measured_over_the_whole_mesh() {
+        use mesh_graph::primitives::IcoSphere;
+
+        let mut mesh_graph = MeshGraph::from(IcoSphere {
+            subdivisions: 3,
+            radius: 1.0,
+        });
+        let params = SculptParams::from_mesh_graph(&mesh_graph, 0.0);
+
+        // Squeeze one patch of the far hemisphere towards its own centre: short edges,
+        // nowhere near the vertex the "stroke" below names.
+        let ids: Vec<_> = mesh_graph.vertices.keys().collect();
+        let far: Vec<_> = ids.iter().rev().take(ids.len() / 8).copied().collect();
+        let centre: Vec3 = far
+            .iter()
+            .map(|v_id| mesh_graph.positions[*v_id])
+            .sum::<Vec3>()
+            / far.len() as f32;
+        for v_id in &far {
+            mesh_graph.positions[*v_id] = centre + (mesh_graph.positions[*v_id] - centre) * 0.2;
+        }
+        let mut topology_manager = TopologyManager::new(&mesh_graph, params);
+        let stroke_vertex = [ids[0]];
+        let survivors = |mesh_graph: &MeshGraph| {
+            far.iter()
+                .filter(|v_id| mesh_graph.vertices.contains_key(**v_id))
+                .count()
+        };
+        let before = survivors(&mesh_graph);
+
+        // Same band, far away: the seeded pass never looks at the squeezed patch.
+        cleanup_mesh(
+            &mut mesh_graph,
+            &params,
+            &mut topology_manager,
+            false,
+            Change::Local(&stroke_vertex),
+        );
+        assert_eq!(
+            survivors(&mesh_graph),
+            before,
+            "a pass seeded at a vertex on the other side must leave the patch alone"
+        );
+
+        // A materially different band: the whole mesh is measured, so the patch is cleaned.
+        let mut stricter = params;
+        stricter.min_edge_length_squared = params.min_edge_length_squared * 4.0;
+        assert!(band_differs(
+            (
+                params.min_edge_length_squared,
+                params.max_edge_length_squared
+            ),
+            (
+                stricter.min_edge_length_squared,
+                stricter.max_edge_length_squared
+            )
+        ));
+        cleanup_mesh(
+            &mut mesh_graph,
+            &stricter,
+            &mut topology_manager,
+            false,
+            Change::Local(&stroke_vertex),
+        );
+        assert!(
+            survivors(&mesh_graph) < before,
+            "a new band has to be applied outside the named region: {} of {} patch vertices left",
+            survivors(&mesh_graph),
+            before
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ license = "MIT"
 name = "freestyle-sculpt"
 readme = "README.md"
 repository = "https://github.com/Synphonyte/freestyle-sculpt"
-version = "0.12.0"
+version = "0.13.0"
 
 [dependencies]
 bevy = { version = "0.20", default-features = false, optional = true }
@@ -23,7 +23,7 @@ hashbrown = { version = "0.17", default-features = false, features = [
 ] }
 itertools = "0.15"
 lazy_static = { version = "1.5", optional = true }
-mesh-graph = { git = "https://github.com/Synphonyte/mesh-graph", branch = "main" }
+mesh-graph = "0.12"
 ordered-float = "5"
 parry3d = "0.31"
 rapier3d = { version = "0.36" }

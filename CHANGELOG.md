@@ -5,6 +5,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-07
+
 - Updated `mesh-graph` to 0.12, `parry3d` to 0.31, `bevy` to 0.20 and `rerun` to 0.43.
   `TopologyManager`'s protected sets are now `mesh_graph::hash` sets
 - `morphological_open_close` zips sheets that its offset puts exactly face to face
@@ -54,14 +56,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.35-1.45x. The merged geometry is unchanged (`sync_marks_only_the_colliders_that_moved`
   pins the property)
 
-  Scoping the cleanup pass itself was measured twice and dropped. To the region a merge
-  touched: 2.0 ms scoped against 2.3 ms for a whole-mesh pass at 122,880 halfedges,
-  because that pass costs 2.1 ms before it collapses anything (`halfedges_map` maps
-  every edge) and the merge's region there carried almost all of that work again. To a
-  brush region: 30 passes over the 596-vertex region an erode stroke selects cost
-  52.9 ms scoped against 48.3 ms whole, and left more edges out of band (880 against
-  710) - `run_scoped`'s bookkeeping and the collapse's whole-mesh boundary snapshots are
-  paid either way, and the work scoping can skip is not where the work is
+  Scoping the cleanup pass itself was measured twice and dropped, and that conclusion no
+  longer holds: what made it lose was the bookkeeping around the scope, not the scope -
+  `run_scoped`'s selection maintenance, and the collapse taking whole-mesh boundary
+  snapshots before every collapse. `mesh-graph` now records the boundary where it forms
+  and repairs the vertex seeds where they change, so the pass is seeded per stroke,
+  below. To the region a merge touched it was 2.0 ms scoped against 2.3 ms whole at
+  122,880 halfedges, and to a brush region 30 passes cost 52.9 ms scoped against 48.3 ms
+  whole while leaving more edges out of band (880 against 710)
+- `cleanup_mesh` takes a `Change`: what the caller deformed since the mesh was last in
+  band, and whether that patch is local. Both edge-length passes are then seeded there -
+  a collision moves a handful of edges, not the mesh's - and the collider sync visits
+  only the vertices named. `Change::Local` seeds the passes, `Change::Wide` still syncs
+  selectively but keeps the passes whole-mesh (hole punch: seeding it measured slower,
+  44.5 s against 39.8 s over the recorded replays), `Change::Unknown` is the old
+  behaviour. A seeded collapse costs 0.009 ms against 0.186 ms whole at 55,680
+  halfedges for the same faces removed; the seeded subdivision 0.026 against 0.139 ms in
+  band, and 0.037 against 0.213 ms for a stroke that stretches one vertex
+- `cleanup_mesh` no longer claims the mesh is in band when it did not measure all of it.
+  `TopologyManager::edges_in_band` is what lets `apply` skip its pre-move whole-mesh pass,
+  and the skip used to be granted after a cleanup whose subdivision had just created
+  edges it never checks against the minimum - so those edges waited for a whole-mesh pass
+  that the skip kept avoiding, and they accumulated stroke after stroke. The subdivision
+  now reports every vertex it creates (`mesh-graph`), and a cleanup it created geometry
+  in records `edges_in_band = false`. Measured over 150 erode/dilate strokes on an
+  icosphere: 1440 short edges left for a whole-mesh pass as reviewed, 1045 before the
+  passes were scoped, 23 now, with the peak at 57 against 35. `a_seeded_cleanup_...` and
+  `many_strokes_keep_the_edge_length_band` pin the property: after every stroke, a
+  cleanup that left a whole-mesh pass some work must not have reported in band
+- A materially different edge-length band (5% relative) voids the recorded verdict and
+  the caller's region, so a changed `SculptParams` is measured over the whole mesh
+  instead of only where the stroke worked
+- `TopologyManager::sync_mesh_graph` takes the set of vertices the cleanup changed and
+  visits only those, reconciling the whole mesh once per cleanup instead of once per
+  iteration. On the ten recorded replays that was ~16k whole-mesh walks, 40.4 s -> 32.3 s
 - `DeformationField::apply` skips its pre-move whole-mesh pass when the mesh is known to
   be in band. `TopologyManager` records the last `cleanup_mesh` verdict (`edges_in_band`,
   with `invalidate_edges_in_band` for anything that moves vertices outside the cleanup),

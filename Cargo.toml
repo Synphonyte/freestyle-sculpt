@@ -21,7 +21,7 @@ hashbrown = { version = "0.17", default-features = false, features = [
     "inline-more",
     "raw-entry",
 ] }
-itertools = "0.15"
+itertools = "0.16"
 lazy_static = { version = "1.5", optional = true }
 mesh-graph = "0.12"
 ordered-float = "5"
